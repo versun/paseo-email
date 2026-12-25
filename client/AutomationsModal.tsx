@@ -38,6 +38,10 @@ import {
   type TriggerEventType,
   type TriggerExecutionMode,
   type TriggerFlagChange,
+  type TriggerKeywordCondition,
+  type TriggerKeywordField,
+  type TriggerKeywordLogic,
+  type TriggerKeywordOperator,
   type TriggerNotifyPolicy,
   type TriggerRule,
   type TriggerRuleInput,
@@ -56,8 +60,23 @@ import {
   TRIGGER_RULE_TEMPLATES,
   type TriggerTemplateId,
 } from "../shared/settings";
-import { resolveEffectiveTriggerActions } from "../shared/triggers";
-import { AgentModelPicker, OverlayHost, type OverlayHostHandle } from "./AgentModelPicker";
+import {
+  mergeKeywordTokens,
+  normalizeKeywordConditions,
+  parseKeywordTokens,
+  resolveEffectiveTriggerActions,
+  resolveTriggerKeywordConditions,
+  summarizeTriggerKeywordFilters,
+  TRIGGER_MAX_KEYWORD_CONDITIONS,
+  TRIGGER_MAX_KEYWORDS_PER_CONDITION,
+} from "../shared/triggers";
+import {
+  AgentModelPicker,
+  InlineSelect,
+  OverlayHost,
+  type InlineSelectOption,
+  type OverlayHostHandle,
+} from "./AgentModelPicker";
 import { useEmailTranslation } from "./i18n";
 
 export const TRIGGERS_QUERY_KEY = ["email", "triggers"] as const;
@@ -973,6 +992,7 @@ function AutomationsWorkbench({
                   rule.allowedActions,
                   aiPermissionMode,
                 );
+                const keywordSummary = summarizeTriggerKeywordFilters(rule.filter);
                 const hasExcludedAccounts = rule.filter.accountIds.some((id) =>
                   aiAllowedAccountIds.length > 0
                     ? !allowedAccountIdSet.has(id)
@@ -1040,6 +1060,67 @@ function AutomationsWorkbench({
                               {eventLabel(rule.event)}
                             </Text>
                           </View>
+                          {keywordSummary.includeCount > 0 ? (
+                            <View
+                              style={[
+                                styles.badge,
+                                {
+                                  backgroundColor: theme.colors.surface1,
+                                  borderColor: theme.colors.statusSuccess,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: theme.colors.statusSuccess,
+                                  fontSize: 11,
+                                  fontWeight: "600",
+                                }}
+                              >
+                                {t("triggers.tagKeywordsInclude", {
+                                  count: keywordSummary.includeCount,
+                                })}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {keywordSummary.excludeCount > 0 ? (
+                            <View
+                              style={[
+                                styles.badge,
+                                {
+                                  backgroundColor: theme.colors.surface1,
+                                  borderColor: theme.colors.statusDanger,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: theme.colors.statusDanger,
+                                  fontSize: 11,
+                                  fontWeight: "600",
+                                }}
+                              >
+                                {t("triggers.tagKeywordsExclude", {
+                                  count: keywordSummary.excludeCount,
+                                })}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {keywordSummary.conditionCount > 1 && keywordSummary.logic === "any" ? (
+                            <View
+                              style={[
+                                styles.badge,
+                                {
+                                  backgroundColor: theme.colors.surface1,
+                                  borderColor: theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                                {t("triggers.tagKeywordLogicAny")}
+                              </Text>
+                            </View>
+                          ) : null}
                           {rule.executionMode === "full_agent" &&
                           rule.sessionMode !== "existing_agent" ? (
                             <View
@@ -1646,7 +1727,172 @@ function AutomationRunChatView({
 }
 
 // ---------------------------------------------------------------------------
-// Simplified Template-First Rule Editor View (Inline in Single Modal)
+// Multi-Keyword Chip Input (Supports Enter, Delimiters, and Batch Paste)
+// ---------------------------------------------------------------------------
+
+interface EditableKeywordConditionRow {
+  key: string;
+  field: TriggerKeywordField;
+  operator: TriggerKeywordOperator;
+  keywords: string[];
+  draft: string;
+}
+
+const KEYWORD_DELIMITER_RE = /[,，;；\r\n]/;
+
+interface KeywordTokenInputProps {
+  keywords: readonly string[];
+  draft: string;
+  isExclude: boolean;
+  placeholder: string;
+  morePlaceholder: string;
+  addLabel: string;
+  removeLabelFor: (keyword: string) => string;
+  theme: PluginHostProps["theme"];
+  onDraftChange: (next: string) => void;
+  onCommitTokens: (tokens: string[]) => void;
+  onRemoveKeyword: (index: number) => void;
+}
+
+function KeywordTokenInput({
+  keywords,
+  draft,
+  isExclude,
+  placeholder,
+  morePlaceholder,
+  addLabel,
+  removeLabelFor,
+  theme,
+  onDraftChange,
+  onCommitTokens,
+  onRemoveKeyword,
+}: KeywordTokenInputProps) {
+  const fontSizeSm = theme.fontSize?.sm ?? 12;
+  const accentColor = isExclude ? theme.colors.statusDanger : theme.colors.accent;
+  const atLimit = keywords.length >= TRIGGER_MAX_KEYWORDS_PER_CONDITION;
+
+  const commitDraft = (raw: string) => {
+    const tokens = parseKeywordTokens(raw);
+    if (tokens.length > 0) {
+      onCommitTokens(tokens);
+    }
+    onDraftChange("");
+  };
+
+  const handleChangeText = (next: string) => {
+    if (KEYWORD_DELIMITER_RE.test(next)) {
+      commitDraft(next);
+      return;
+    }
+    onDraftChange(next);
+  };
+
+  return (
+    <View
+      style={[
+        styles.tokenBox,
+        {
+          backgroundColor: theme.colors.surface0,
+          borderColor: isExclude ? theme.colors.statusDanger : theme.colors.border,
+        },
+      ]}
+    >
+      {keywords.length > 0 ? (
+        <View style={styles.tokenChipWrap}>
+          {keywords.map((kw, index) => (
+            <View
+              key={`${kw.toLowerCase()}-${index}`}
+              style={[
+                styles.keywordChip,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: accentColor,
+                },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: accentColor,
+                  fontSize: 11,
+                  fontWeight: "600",
+                  maxWidth: 180,
+                }}
+              >
+                {isExclude ? "−" : "+"} {kw}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={removeLabelFor(kw)}
+                hitSlop={4}
+                onPress={() => onRemoveKeyword(index)}
+                style={styles.keywordChipRemove}
+              >
+                <Icon name="X" size={11} color={accentColor} />
+              </Pressable>
+            </View>
+          ))}
+        </View>
+      ) : null}
+
+      {!atLimit ? (
+        <View style={styles.tokenInputRow}>
+          <TextInput
+            value={draft}
+            onChangeText={handleChangeText}
+            onSubmitEditing={() => commitDraft(draft)}
+            onKeyPress={(e) => {
+              if (
+                e.nativeEvent.key === "Backspace" &&
+                draft.length === 0 &&
+                keywords.length > 0
+              ) {
+                onRemoveKeyword(keywords.length - 1);
+              }
+            }}
+            returnKeyType="done"
+            submitBehavior="submit"
+            placeholder={keywords.length > 0 ? morePlaceholder : placeholder}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={[
+              styles.tokenTextInput,
+              {
+                color: theme.colors.foreground,
+                fontSize: fontSizeSm,
+              },
+            ]}
+          />
+          {draft.trim().length > 0 ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => commitDraft(draft)}
+              style={[
+                styles.tokenAddBtn,
+                {
+                  backgroundColor: accentColor,
+                },
+              ]}
+            >
+              <Icon name="Plus" size={11} color={theme.colors.accentForeground} />
+              <Text
+                style={{
+                  color: theme.colors.accentForeground,
+                  fontSize: 11,
+                  fontWeight: "600",
+                }}
+              >
+                {addLabel}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// When-If-Then Rule Editor View (Inline in Single Modal)
 // ---------------------------------------------------------------------------
 
 interface AutomationRuleEditorViewProps {
@@ -1676,6 +1922,7 @@ interface AutomationRuleEditorViewProps {
 function AutomationRuleEditorView({
   theme,
   hostId,
+  compact,
   initialRule,
   initialTemplateId,
   globalDefaultProviderModel,
@@ -1697,6 +1944,7 @@ function AutomationRuleEditorView({
   const toast = useToast();
   const fontSizeSm = theme.fontSize?.sm ?? 12;
   const fontSizeBase = theme.fontSize?.base ?? 14;
+  const nextRowKeyRef = useRef(1);
 
   const templatePrompt = (id: TriggerTemplateId): string => {
     switch (id) {
@@ -1747,17 +1995,32 @@ function AutomationRuleEditorView({
   );
   const [prompt, setPrompt] = useState(initialRule?.prompt ?? seed?.prompt ?? "");
 
-  // Optional pre-filters
+  // IF pre-filters (scope + structured multi-keyword conditions)
   const [accountIds, setAccountIds] = useState<string[]>(initialRule?.filter.accountIds ?? []);
   const [folder, setFolder] = useState<StoredFolder | "">(initialRule?.filter.folder ?? "");
   const [targetMailbox, setTargetMailbox] = useState(initialRule?.filter.targetMailbox ?? "");
   const [flagChange, setFlagChange] = useState<TriggerFlagChange>(
     initialRule?.filter.flagChange ?? "any",
   );
-  const [fromContains, setFromContains] = useState(initialRule?.filter.fromContains ?? "");
-  const [subjectContains, setSubjectContains] = useState(
-    initialRule?.filter.subjectContains ?? "",
+  const [keywordLogic, setKeywordLogic] = useState<TriggerKeywordLogic>(
+    initialRule?.filter.keywordLogic ?? "all",
   );
+  const [keywordRows, setKeywordRows] = useState<EditableKeywordConditionRow[]>(() => {
+    const initialConditions: TriggerKeywordCondition[] = initialRule
+      ? resolveTriggerKeywordConditions(initialRule.filter)
+      : [];
+    return initialConditions.map((cond, idx) => {
+      nextRowKeyRef.current = Math.max(nextRowKeyRef.current, idx + 2);
+      return {
+        key: `kw_${idx + 1}`,
+        field: cond.field,
+        operator: cond.operator,
+        keywords: [...cond.keywords],
+        draft: "",
+      };
+    });
+  });
+  const [openDropdownKey, setOpenDropdownKey] = useState<string | null>(null);
 
   // Advanced options (all backed by sensible CoC defaults)
   const [executionMode, setExecutionMode] = useState<TriggerExecutionMode>(
@@ -1786,16 +2049,6 @@ function AutomationRuleEditorView({
     initialRule?.notifyPolicy ?? seed?.notifyPolicy ?? "on_error",
   );
 
-  const hasInitialFilters = Boolean(
-    initialRule &&
-      (initialRule.filter.accountIds.length > 0 ||
-        initialRule.filter.folder ||
-        (initialRule.event === "on_flag_change" &&
-          initialRule.filter.flagChange &&
-          initialRule.filter.flagChange !== "any") ||
-        initialRule.filter.fromContains ||
-        initialRule.filter.subjectContains),
-  );
   const hasInitialAdvanced = Boolean(
     initialRule &&
       (initialRule.executionMode !== "safe_triage" ||
@@ -1812,10 +2065,69 @@ function AutomationRuleEditorView({
         initialRule.includeRemoteSync),
   );
 
-  const [showFilters, setShowFilters] = useState(hasInitialFilters);
+  const [showFilters, setShowFilters] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(hasInitialAdvanced);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [enablingAutoSync, setEnablingAutoSync] = useState(false);
+
+  const fieldOptions = useMemo<InlineSelectOption[]>(
+    () => [
+      { value: "from", label: t("triggers.filterFieldFrom") },
+      { value: "subject", label: t("triggers.filterFieldSubject") },
+      { value: "body", label: t("triggers.filterFieldBody") },
+      { value: "subject_or_body", label: t("triggers.filterFieldSubjectOrBody") },
+    ],
+    [t],
+  );
+
+  const operatorOptions = useMemo<InlineSelectOption[]>(
+    () => [
+      { value: "contains_any", label: t("triggers.filterOpContainsAny") },
+      { value: "contains_all", label: t("triggers.filterOpContainsAll") },
+      { value: "excludes_any", label: t("triggers.filterOpExcludesAny") },
+    ],
+    [t],
+  );
+
+  const addKeywordRow = (operator: TriggerKeywordOperator = "contains_any") => {
+    setKeywordRows((prev) => {
+      if (prev.length >= TRIGGER_MAX_KEYWORD_CONDITIONS) return prev;
+      const flushed = prev.map((row) => {
+        if (!row.draft.trim()) return row;
+        const tokens = parseKeywordTokens(row.draft);
+        return {
+          ...row,
+          keywords: mergeKeywordTokens(row.keywords, tokens),
+          draft: "",
+        };
+      });
+      const key = `kw_${nextRowKeyRef.current++}`;
+      const defaultField: TriggerKeywordField =
+        operator === "excludes_any" ? "subject_or_body" : "subject";
+      return [
+        ...flushed,
+        {
+          key,
+          field: defaultField,
+          operator,
+          keywords: [],
+          draft: "",
+        },
+      ];
+    });
+  };
+
+  const updateKeywordRow = (
+    key: string,
+    updater: (row: EditableKeywordConditionRow) => EditableKeywordConditionRow,
+  ) => {
+    setKeywordRows((prev) => prev.map((row) => (row.key === key ? updater(row) : row)));
+  };
+
+  const removeKeywordRow = (key: string) => {
+    setOpenDropdownKey((prev) => (prev && prev.startsWith(`${key}:`) ? null : prev));
+    setKeywordRows((prev) => prev.filter((row) => row.key !== key));
+  };
 
   const applyTemplate = (id: TriggerTemplateId) => {
     setSelectedTemplate(id);
@@ -1916,6 +2228,13 @@ function AutomationRuleEditorView({
     }
     setErrorText(null);
     const cleanedAccountIds = accountIds.filter((id) => !excludedSelectedAccountSet.has(id));
+    const resolvedKeywordConditions = normalizeKeywordConditions(
+      keywordRows.map((row) => ({
+        field: row.field,
+        operator: row.operator,
+        keywords: mergeKeywordTokens(row.keywords, parseKeywordTokens(row.draft)),
+      })),
+    );
     const normalizedModel =
       sessionMode !== "existing_agent"
         ? normalizeAgentModelFields(agentProvider, agentModel)
@@ -1938,8 +2257,12 @@ function AutomationRuleEditorView({
           ? { targetMailbox: targetMailbox.trim() }
           : {}),
         ...(event === "on_flag_change" ? { flagChange } : {}),
-        ...(fromContains.trim() ? { fromContains: fromContains.trim() } : {}),
-        ...(subjectContains.trim() ? { subjectContains: subjectContains.trim() } : {}),
+        ...(resolvedKeywordConditions.length > 0
+          ? {
+              keywordLogic,
+              keywordConditions: resolvedKeywordConditions,
+            }
+          : { keywordConditions: [] }),
       },
       prompt: prompt.trim(),
       executionMode: sessionMode === "existing_agent" ? "safe_triage" : executionMode,
@@ -1992,12 +2315,15 @@ function AutomationRuleEditorView({
         ? t("settings.aiModeDraftOnly")
         : t("settings.aiModeFull");
 
+  const activeKeywordRowCount = keywordRows.filter(
+    (row) => row.keywords.length > 0 || row.draft.trim().length > 0,
+  ).length;
+
   const activeFilterCount =
     (accountIds.length > 0 ? 1 : 0) +
     (folder ? 1 : 0) +
     (event === "on_flag_change" && flagChange !== "any" ? 1 : 0) +
-    (fromContains.trim() ? 1 : 0) +
-    (subjectContains.trim() ? 1 : 0);
+    activeKeywordRowCount;
 
   return (
     <View style={styles.stackGap}>
@@ -2022,495 +2348,810 @@ function AutomationRuleEditorView({
       </View>
 
       {errorText ? (
+        <View
+          style={[
+            styles.warningBanner,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.statusDanger,
+            },
+          ]}
+        >
+          <Icon name="AlertCircle" size={14} color={theme.colors.statusDanger} />
+          <Text style={{ flex: 1, color: theme.colors.statusDanger, fontSize: fontSizeSm }}>
+            {errorText}
+          </Text>
+        </View>
+      ) : null}
+
+      {/* Quick-Start Templates (new rule only) */}
+      {!initialRule ? (
+        <View style={styles.templateSection}>
+          <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+            {t("triggers.templatesLabel")}
+          </Text>
+          <View style={styles.chipWrap}>
+            {TRIGGER_RULE_TEMPLATES.map((tpl) => {
+              const active = selectedTemplate === tpl.id;
+              return (
+                <Pressable
+                  key={tpl.id}
+                  accessibilityRole="button"
+                  onPress={() => applyTemplate(tpl.id)}
+                  style={[
+                    styles.selectChip,
+                    {
+                      backgroundColor: active ? theme.colors.accent : theme.colors.surface0,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                      fontSize: fontSizeSm,
+                      fontWeight: active ? "600" : "400",
+                    }}
+                  >
+                    {templateTitle(tpl.id)}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
+
+      {/* Step 1: WHEN — Rule identity & trigger event */}
+      <SettingsCard>
+        <View
+          style={[
+            styles.sectionStepHeader,
+            { borderBottomColor: theme.colors.border },
+          ]}
+        >
           <View
             style={[
-              styles.warningBanner,
+              styles.stepBadge,
               {
-                backgroundColor: theme.colors.surface1,
-                borderColor: theme.colors.statusDanger,
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.accent,
               },
             ]}
           >
-            <Icon name="AlertCircle" size={14} color={theme.colors.statusDanger} />
-            <Text style={{ flex: 1, color: theme.colors.statusDanger, fontSize: fontSizeSm }}>
-              {errorText}
+            <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "700" }}>
+              {t("triggers.sectionWhenBadge")}
             </Text>
           </View>
-        ) : null}
+          <Text
+            style={{
+              flex: 1,
+              color: theme.colors.foreground,
+              fontSize: fontSizeSm + 1,
+              fontWeight: "600",
+            }}
+          >
+            {t("triggers.sectionWhenTitle")}
+          </Text>
+        </View>
 
-        {/* Quick-Start Templates (new rule only) */}
-        {!initialRule ? (
-          <View style={styles.templateSection}>
-            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foregroundMuted }}>
-              {t("triggers.templatesLabel")}
+        <SettingsRow label={t("triggers.ruleNameLabel")}>
+          <TextInput
+            value={name}
+            onChangeText={(text) => {
+              setName(text);
+              if (errorText) setErrorText(null);
+            }}
+            placeholder={t("triggers.ruleNamePlaceholder")}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={[
+              styles.textInput,
+              {
+                color: theme.colors.foreground,
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.border,
+                fontSize: fontSizeBase,
+              },
+            ]}
+          />
+        </SettingsRow>
+
+        <SettingsSwitch
+          label={t("triggers.ruleEnabledLabel")}
+          hint={t("triggers.ruleEnabledHint")}
+          value={enabled}
+          disabled={saving}
+          onValueChange={setEnabled}
+        />
+
+        <SettingsSelect<TriggerEventType>
+          label={t("triggers.eventLabel")}
+          value={event}
+          options={[
+            { label: t("triggers.eventReceive"), value: "on_receive" },
+            { label: t("triggers.eventSent"), value: "on_sent" },
+            { label: t("triggers.eventMove"), value: "on_move" },
+            { label: t("triggers.eventFlagChange"), value: "on_flag_change" },
+          ]}
+          onValueChange={(next) => {
+            if (
+              next === "on_receive" ||
+              next === "on_sent" ||
+              next === "on_move" ||
+              next === "on_flag_change"
+            ) {
+              setEvent(next);
+            }
+          }}
+        />
+      </SettingsCard>
+
+      {/* Contextual Warnings (surfaced even while Advanced Options remain collapsed) */}
+      {event === "on_receive" && syncIntervalMinutes <= 0 ? (
+        <View
+          style={[
+            styles.warningBanner,
+            {
+              backgroundColor: theme.colors.surface0,
+              borderColor: theme.colors.statusWarning,
+              flexDirection: "column",
+              alignItems: "flex-start",
+              gap: 8,
+            },
+          ]}
+        >
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+            <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+            <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}>
+              {t("triggers.manualSyncWarning")}
             </Text>
-            <View style={styles.chipWrap}>
-              {TRIGGER_RULE_TEMPLATES.map((tpl) => {
-                const active = selectedTemplate === tpl.id;
-                return (
+          </View>
+          {onEnableAutoSync ? (
+            <Pressable
+              accessibilityRole="button"
+              disabled={enablingAutoSync}
+              onPress={() => {
+                if (enablingAutoSync) return;
+                setEnablingAutoSync(true);
+                void Promise.resolve()
+                  .then(() => onEnableAutoSync())
+                  .catch((err) => {
+                    toast.error(err instanceof Error ? err.message : t("settings.saveError"));
+                  })
+                  .finally(() => {
+                    setEnablingAutoSync(false);
+                  });
+              }}
+              style={[
+                styles.miniBtn,
+                {
+                  backgroundColor: theme.colors.accent,
+                  borderColor: theme.colors.accent,
+                  opacity: enablingAutoSync ? 0.5 : 1,
+                },
+              ]}
+            >
+              <Icon name="RefreshCw" size={12} color={theme.colors.accentForeground} />
+              <Text
+                style={{
+                  color: theme.colors.accentForeground,
+                  fontSize: 11,
+                  fontWeight: "600",
+                }}
+              >
+                {t("triggers.enableAutoSyncAction")}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      {excludedSelectedAccountIds.length > 0 ? (
+        <View
+          style={[
+            styles.warningBanner,
+            {
+              backgroundColor: theme.colors.surface0,
+              borderColor: theme.colors.statusWarning,
+              flexDirection: "column",
+              alignItems: "flex-start",
+              gap: 8,
+            },
+          ]}
+        >
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+            <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+            <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}>
+              {t("triggers.filterExcludedAccountsWarning", {
+                accounts: excludedSelectedAccountIds.map(formatAccountIdLabel).join(", "),
+              })}
+            </Text>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            onPress={removeExcludedAccounts}
+            style={[
+              styles.miniBtn,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.statusWarning,
+              },
+            ]}
+          >
+            <Icon name="X" size={12} color={theme.colors.statusWarning} />
+            <Text
+              style={{
+                color: theme.colors.statusWarning,
+                fontSize: 11,
+                fontWeight: "600",
+              }}
+            >
+              {t("triggers.filterRemoveExcludedAccounts")}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {!showAdvanced && cappedActions.length > 0 ? (
+        <View
+          style={[
+            styles.warningBanner,
+            {
+              backgroundColor: theme.colors.surface0,
+              borderColor: theme.colors.statusWarning,
+            },
+          ]}
+        >
+          <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+          <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}>
+            {t("triggers.permissionCeilingWarning", {
+              mode: globalModeLabel,
+              actions: cappedActions.map(actionLabel).join(", "),
+            })}
+          </Text>
+        </View>
+      ) : null}
+
+      {/* Step 2: IF — Zero-Token Pre-filters & Multi-Keyword Condition Builder */}
+      <SettingsCard>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
+            setOpenDropdownKey(null);
+            setShowFilters((v) => !v);
+          }}
+          style={[
+            styles.collapseHeader,
+            showFilters ? { borderBottomWidth: 1, borderBottomColor: theme.colors.border } : null,
+          ]}
+        >
+          <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon
+              name={showFilters ? "ChevronDown" : "ChevronRight"}
+              size={14}
+              color={theme.colors.foregroundMuted}
+            />
+            <View
+              style={[
+                styles.stepBadge,
+                {
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.accent,
+                },
+              ]}
+            >
+              <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "700" }}>
+                {t("triggers.sectionIfBadge")}
+              </Text>
+            </View>
+            <Text
+              style={{
+                color: theme.colors.foreground,
+                fontSize: fontSizeSm + 1,
+                fontWeight: "600",
+              }}
+            >
+              {t("triggers.sectionIfTitle")}
+            </Text>
+          </View>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+            {activeFilterCount > 0
+              ? t("triggers.filterSummaryCounts", { conditions: activeFilterCount })
+              : t("triggers.filterSummaryNone")}
+          </Text>
+        </Pressable>
+
+        {showFilters ? (
+          <>
+            {allowedAccounts.length > 1 || excludedSelectedAccountIds.length > 0 ? (
+              <SettingsRow
+                label={t("triggers.filterAccountsLabel")}
+                hint={t("triggers.filterAccountsHint")}
+              >
+                <View style={styles.chipWrap}>
                   <Pressable
-                    key={tpl.id}
                     accessibilityRole="button"
-                    onPress={() => applyTemplate(tpl.id)}
+                    onPress={() => setAccountIds([])}
                     style={[
                       styles.selectChip,
                       {
-                        backgroundColor: active ? theme.colors.accent : theme.colors.surface0,
-                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                        backgroundColor:
+                          accountIds.length === 0 ? theme.colors.accent : theme.colors.surface0,
+                        borderColor:
+                          accountIds.length === 0 ? theme.colors.accent : theme.colors.border,
                       },
                     ]}
                   >
                     <Text
                       style={{
-                        color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                        color:
+                          accountIds.length === 0
+                            ? theme.colors.accentForeground
+                            : theme.colors.foreground,
                         fontSize: fontSizeSm,
-                        fontWeight: active ? "600" : "400",
+                        fontWeight: accountIds.length === 0 ? "600" : "400",
                       }}
                     >
-                      {templateTitle(tpl.id)}
+                      {t("triggers.filterAllAllowedAccounts")}
                     </Text>
                   </Pressable>
-                );
-              })}
-            </View>
-          </View>
-        ) : null}
-
-        {/* Primary Fields (Always Visible: Name, Event, Prompt) */}
-        <SettingsCard>
-          <SettingsRow label={t("triggers.ruleNameLabel")}>
-            <TextInput
-              value={name}
-              onChangeText={(text) => {
-                setName(text);
-                if (errorText) setErrorText(null);
-              }}
-              placeholder={t("triggers.ruleNamePlaceholder")}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={[
-                styles.textInput,
-                {
-                  color: theme.colors.foreground,
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: theme.colors.border,
-                  fontSize: fontSizeBase,
-                },
-              ]}
-            />
-          </SettingsRow>
-
-          <SettingsSwitch
-            label={t("triggers.ruleEnabledLabel")}
-            hint={t("triggers.ruleEnabledHint")}
-            value={enabled}
-            disabled={saving}
-            onValueChange={setEnabled}
-          />
-
-          <SettingsSelect<TriggerEventType>
-            label={t("triggers.eventLabel")}
-            value={event}
-            options={[
-              { label: t("triggers.eventReceive"), value: "on_receive" },
-              { label: t("triggers.eventSent"), value: "on_sent" },
-              { label: t("triggers.eventMove"), value: "on_move" },
-              { label: t("triggers.eventFlagChange"), value: "on_flag_change" },
-            ]}
-            onValueChange={(next) => {
-              if (
-                next === "on_receive" ||
-                next === "on_sent" ||
-                next === "on_move" ||
-                next === "on_flag_change"
-              ) {
-                setEvent(next);
-              }
-            }}
-          />
-
-          <SettingsRow
-            label={t("triggers.promptLabel")}
-            hint={t("triggers.promptHint", { vars: TEMPLATE_VARS_TEXT })}
-          >
-            <TextInput
-              value={prompt}
-              onChangeText={(text) => {
-                setPrompt(text);
-                if (errorText) setErrorText(null);
-              }}
-              multiline
-              numberOfLines={4}
-              placeholder={t("triggers.promptPlaceholder")}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={[
-                styles.promptInput,
-                {
-                  color: theme.colors.foreground,
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: theme.colors.border,
-                  fontSize: fontSizeSm,
-                },
-              ]}
-            />
-          </SettingsRow>
-        </SettingsCard>
-
-        {/* Contextual Warnings (surfaced even while Advanced Options remain collapsed) */}
-        {event === "on_receive" && syncIntervalMinutes <= 0 ? (
-          <View
-            style={[
-              styles.warningBanner,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.statusWarning,
-                flexDirection: "column",
-                alignItems: "flex-start",
-                gap: 8,
-              },
-            ]}
-          >
-            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-              <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
-              <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}>
-                {t("triggers.manualSyncWarning")}
-              </Text>
-            </View>
-            {onEnableAutoSync ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={enablingAutoSync}
-                onPress={() => {
-                  if (enablingAutoSync) return;
-                  setEnablingAutoSync(true);
-                  void Promise.resolve()
-                    .then(() => onEnableAutoSync())
-                    .catch((err) => {
-                      toast.error(err instanceof Error ? err.message : t("settings.saveError"));
-                    })
-                    .finally(() => {
-                      setEnablingAutoSync(false);
-                    });
-                }}
-                style={[
-                  styles.miniBtn,
-                  {
-                    backgroundColor: theme.colors.accent,
-                    borderColor: theme.colors.accent,
-                    opacity: enablingAutoSync ? 0.5 : 1,
-                  },
-                ]}
-              >
-                <Icon name="RefreshCw" size={12} color={theme.colors.accentForeground} />
-                <Text
-                  style={{
-                    color: theme.colors.accentForeground,
-                    fontSize: 11,
-                    fontWeight: "600",
-                  }}
-                >
-                  {t("triggers.enableAutoSyncAction")}
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        ) : null}
-
-        {excludedSelectedAccountIds.length > 0 ? (
-          <View
-            style={[
-              styles.warningBanner,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.statusWarning,
-                flexDirection: "column",
-                alignItems: "flex-start",
-                gap: 8,
-              },
-            ]}
-          >
-            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-              <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
-              <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}>
-                {t("triggers.filterExcludedAccountsWarning", {
-                  accounts: excludedSelectedAccountIds.map(formatAccountIdLabel).join(", "),
-                })}
-              </Text>
-            </View>
-            <Pressable
-              accessibilityRole="button"
-              onPress={removeExcludedAccounts}
-              style={[
-                styles.miniBtn,
-                {
-                  backgroundColor: theme.colors.surface1,
-                  borderColor: theme.colors.statusWarning,
-                },
-              ]}
-            >
-              <Icon name="X" size={12} color={theme.colors.statusWarning} />
-              <Text
-                style={{
-                  color: theme.colors.statusWarning,
-                  fontSize: 11,
-                  fontWeight: "600",
-                }}
-              >
-                {t("triggers.filterRemoveExcludedAccounts")}
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
-
-        {!showAdvanced && cappedActions.length > 0 ? (
-          <View
-            style={[
-              styles.warningBanner,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.statusWarning,
-              },
-            ]}
-          >
-            <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
-            <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}>
-              {t("triggers.permissionCeilingWarning", {
-                mode: globalModeLabel,
-                actions: cappedActions.map(actionLabel).join(", "),
-              })}
-            </Text>
-          </View>
-        ) : null}
-
-        {/* Collapsible Optional Pre-filters */}
-        <SettingsCard>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setShowFilters((v) => !v)}
-            style={styles.collapseHeader}
-          >
-            <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <Icon
-                name={showFilters ? "ChevronDown" : "ChevronRight"}
-                size={14}
-                color={theme.colors.foregroundMuted}
-              />
-              <Text
-                style={{
-                  color: theme.colors.foreground,
-                  fontSize: fontSizeSm + 1,
-                  fontWeight: "600",
-                }}
-              >
-                {t("triggers.filtersTitle")}
-              </Text>
-              {activeFilterCount > 0 ? (
-                <View
-                  style={[
-                    styles.badge,
-                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.accent },
-                  ]}
-                >
-                  <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
-                    {activeFilterCount}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {t("triggers.optionalLabel")}
-            </Text>
-          </Pressable>
-
-          {showFilters ? (
-            <>
-              {allowedAccounts.length > 1 || excludedSelectedAccountIds.length > 0 ? (
-                <SettingsRow
-                  label={t("triggers.filterAccountsLabel")}
-                  hint={t("triggers.filterAccountsHint")}
-                >
-                  <View style={styles.chipWrap}>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => setAccountIds([])}
-                      style={[
-                        styles.selectChip,
-                        {
-                          backgroundColor:
-                            accountIds.length === 0 ? theme.colors.accent : theme.colors.surface0,
-                          borderColor:
-                            accountIds.length === 0 ? theme.colors.accent : theme.colors.border,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={{
-                          color:
-                            accountIds.length === 0
-                              ? theme.colors.accentForeground
-                              : theme.colors.foreground,
-                          fontSize: fontSizeSm,
-                          fontWeight: accountIds.length === 0 ? "600" : "400",
-                        }}
-                      >
-                        {t("triggers.filterAllAllowedAccounts")}
-                      </Text>
-                    </Pressable>
-                    {allowedAccounts.map((acc) => {
-                      const selected = accountIds.includes(acc.id);
-                      const displayName = formatAccountDisplayLabel(acc);
-                      const emailLabel = formatAccountEmailLabel(acc.email);
-                      const chipLabel =
-                        displayName.toLowerCase() === emailLabel.toLowerCase()
-                          ? emailLabel
-                          : `${displayName} (${emailLabel})`;
-                      return (
-                        <Pressable
-                          key={acc.id}
-                          accessibilityRole="button"
-                          onPress={() => toggleAccount(acc.id)}
-                          style={[
-                            styles.selectChip,
-                            {
-                              backgroundColor: selected
-                                ? theme.colors.accent
-                                : theme.colors.surface0,
-                              borderColor: selected ? theme.colors.accent : theme.colors.border,
-                            },
-                          ]}
-                        >
-                          <Text
-                            numberOfLines={1}
-                            style={{
-                              color: selected
-                                ? theme.colors.accentForeground
-                                : theme.colors.foreground,
-                              fontSize: fontSizeSm,
-                              maxWidth: 200,
-                            }}
-                          >
-                            {chipLabel}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                    {excludedSelectedAccountIds.map((id) => (
+                  {allowedAccounts.map((acc) => {
+                    const selected = accountIds.includes(acc.id);
+                    const displayName = formatAccountDisplayLabel(acc);
+                    const emailLabel = formatAccountEmailLabel(acc.email);
+                    const chipLabel =
+                      displayName.toLowerCase() === emailLabel.toLowerCase()
+                        ? emailLabel
+                        : `${displayName} (${emailLabel})`;
+                    return (
                       <Pressable
-                        key={`excluded-${id}`}
+                        key={acc.id}
                         accessibilityRole="button"
-                        onPress={() => toggleAccount(id)}
+                        onPress={() => toggleAccount(acc.id)}
                         style={[
                           styles.selectChip,
                           {
-                            flexDirection: "row",
-                            alignItems: "center",
-                            gap: 4,
-                            backgroundColor: theme.colors.surface1,
-                            borderColor: theme.colors.statusWarning,
+                            backgroundColor: selected
+                              ? theme.colors.accent
+                              : theme.colors.surface0,
+                            borderColor: selected ? theme.colors.accent : theme.colors.border,
                           },
                         ]}
                       >
                         <Text
                           numberOfLines={1}
                           style={{
-                            color: theme.colors.statusWarning,
+                            color: selected
+                              ? theme.colors.accentForeground
+                              : theme.colors.foreground,
                             fontSize: fontSizeSm,
-                            maxWidth: 180,
+                            maxWidth: 200,
                           }}
                         >
-                          {formatAccountIdLabel(id)}
+                          {chipLabel}
                         </Text>
-                        <Icon name="X" size={11} color={theme.colors.statusWarning} />
                       </Pressable>
-                    ))}
-                  </View>
-                </SettingsRow>
-              ) : null}
+                    );
+                  })}
+                  {excludedSelectedAccountIds.map((id) => (
+                    <Pressable
+                      key={`excluded-${id}`}
+                      accessibilityRole="button"
+                      onPress={() => toggleAccount(id)}
+                      style={[
+                        styles.selectChip,
+                        {
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 4,
+                          backgroundColor: theme.colors.surface1,
+                          borderColor: theme.colors.statusWarning,
+                        },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: theme.colors.statusWarning,
+                          fontSize: fontSizeSm,
+                          maxWidth: 180,
+                        }}
+                      >
+                        {formatAccountIdLabel(id)}
+                      </Text>
+                      <Icon name="X" size={11} color={theme.colors.statusWarning} />
+                    </Pressable>
+                  ))}
+                </View>
+              </SettingsRow>
+            ) : null}
 
-              <SettingsSelect
-                label={
-                  event === "on_move"
-                    ? t("triggers.filterTargetFolderLabel")
-                    : t("triggers.filterFolderLabel")
+            <SettingsSelect
+              label={
+                event === "on_move"
+                  ? t("triggers.filterTargetFolderLabel")
+                  : t("triggers.filterFolderLabel")
+              }
+              value={folderSelectValue}
+              options={folderOptions}
+              onValueChange={(next) => {
+                if (next === "__any__") {
+                  setFolder("");
+                  setTargetMailbox("");
+                } else if (next.startsWith("custom:")) {
+                  setFolder("custom");
+                  setTargetMailbox(next.slice("custom:".length));
+                } else {
+                  setFolder(next as StoredFolder);
+                  setTargetMailbox("");
                 }
-                value={folderSelectValue}
-                options={folderOptions}
+              }}
+            />
+
+            {event === "on_flag_change" ? (
+              <SettingsSelect<TriggerFlagChange>
+                label={t("triggers.filterFlagChangeLabel")}
+                value={flagChange}
+                options={[
+                  { label: t("triggers.filterFlagAny"), value: "any" },
+                  { label: t("triggers.filterFlagRead"), value: "read" },
+                  { label: t("triggers.filterFlagUnread"), value: "unread" },
+                  { label: t("triggers.filterFlagStarred"), value: "starred" },
+                  { label: t("triggers.filterFlagUnstarred"), value: "unstarred" },
+                ]}
                 onValueChange={(next) => {
-                  if (next === "__any__") {
-                    setFolder("");
-                    setTargetMailbox("");
-                  } else if (next.startsWith("custom:")) {
-                    setFolder("custom");
-                    setTargetMailbox(next.slice("custom:".length));
-                  } else {
-                    setFolder(next as StoredFolder);
-                    setTargetMailbox("");
+                  if (
+                    next === "any" ||
+                    next === "read" ||
+                    next === "unread" ||
+                    next === "starred" ||
+                    next === "unstarred"
+                  ) {
+                    setFlagChange(next);
                   }
                 }}
               />
+            ) : null}
 
-              {event === "on_flag_change" ? (
-                <SettingsSelect<TriggerFlagChange>
-                  label={t("triggers.filterFlagChangeLabel")}
-                  value={flagChange}
-                  options={[
-                    { label: t("triggers.filterFlagAny"), value: "any" },
-                    { label: t("triggers.filterFlagRead"), value: "read" },
-                    { label: t("triggers.filterFlagUnread"), value: "unread" },
-                    { label: t("triggers.filterFlagStarred"), value: "starred" },
-                    { label: t("triggers.filterFlagUnstarred"), value: "unstarred" },
-                  ]}
-                  onValueChange={(next) => {
-                    if (
-                      next === "any" ||
-                      next === "read" ||
-                      next === "unread" ||
-                      next === "starred" ||
-                      next === "unstarred"
-                    ) {
-                      setFlagChange(next);
-                    }
-                  }}
-                />
+            {/* Structured Keyword Conditions Builder */}
+            <View style={styles.keywordBuilderSection}>
+              <View style={styles.keywordBuilderHeader}>
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: fontSizeSm + 1,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t("triggers.filterKeywordsTitle")}
+                  </Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                    {t("triggers.filterKeywordsHint")}
+                  </Text>
+                </View>
+
+                {keywordRows.length > 0 ? (
+                  <View
+                    style={[
+                      styles.logicSegmented,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: keywordLogic === "all" }}
+                      onPress={() => setKeywordLogic("all")}
+                      style={[
+                        styles.logicSegBtn,
+                        keywordLogic === "all"
+                          ? {
+                              backgroundColor: theme.colors.accent,
+                            }
+                          : null,
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: keywordLogic === "all" ? "600" : "500",
+                          color:
+                            keywordLogic === "all"
+                              ? theme.colors.accentForeground
+                              : theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {t("triggers.filterLogicAll")}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: keywordLogic === "any" }}
+                      onPress={() => setKeywordLogic("any")}
+                      style={[
+                        styles.logicSegBtn,
+                        keywordLogic === "any"
+                          ? {
+                              backgroundColor: theme.colors.accent,
+                            }
+                          : null,
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: keywordLogic === "any" ? "600" : "500",
+                          color:
+                            keywordLogic === "any"
+                              ? theme.colors.accentForeground
+                              : theme.colors.foregroundMuted,
+                        }}
+                      >
+                        {t("triggers.filterLogicAny")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+              </View>
+
+              {keywordRows.length === 0 ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+                  {t("triggers.filterKeywordsEmpty")}
+                </Text>
+              ) : (
+                <View style={styles.conditionRowsList}>
+                  {keywordRows.map((row) => {
+                    const fieldDropdownKey = `${row.key}:field`;
+                    const opDropdownKey = `${row.key}:op`;
+                    const isExclude = row.operator === "excludes_any";
+                    return (
+                      <View
+                        key={row.key}
+                        style={[
+                          styles.conditionRowCard,
+                          {
+                            backgroundColor: theme.colors.surface1,
+                            borderColor: isExclude
+                              ? theme.colors.statusDanger
+                              : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.conditionSelectsRow,
+                            compact ? styles.conditionSelectsRowCompact : null,
+                          ]}
+                        >
+                          <View style={styles.conditionSelectCell}>
+                            <InlineSelect
+                              compact
+                              inlineLabel={t("triggers.filterFieldLabel")}
+                              value={row.field}
+                              options={fieldOptions}
+                              expanded={openDropdownKey === fieldDropdownKey}
+                              cancelLabel={t("app.cancel")}
+                              onToggle={() =>
+                                setOpenDropdownKey((prev) =>
+                                  prev === fieldDropdownKey ? null : fieldDropdownKey,
+                                )
+                              }
+                              onClose={() =>
+                                setOpenDropdownKey((prev) =>
+                                  prev === fieldDropdownKey ? null : prev,
+                                )
+                              }
+                              onValueChange={(next) => {
+                                if (
+                                  next === "from" ||
+                                  next === "subject" ||
+                                  next === "body" ||
+                                  next === "subject_or_body"
+                                ) {
+                                  updateKeywordRow(row.key, (r) => ({ ...r, field: next }));
+                                }
+                                setOpenDropdownKey(null);
+                              }}
+                              theme={theme}
+                            />
+                          </View>
+
+                          <View style={styles.conditionSelectCell}>
+                            <InlineSelect
+                              compact
+                              inlineLabel={t("triggers.filterOperatorLabel")}
+                              value={row.operator}
+                              options={operatorOptions}
+                              expanded={openDropdownKey === opDropdownKey}
+                              cancelLabel={t("app.cancel")}
+                              onToggle={() =>
+                                setOpenDropdownKey((prev) =>
+                                  prev === opDropdownKey ? null : opDropdownKey,
+                                )
+                              }
+                              onClose={() =>
+                                setOpenDropdownKey((prev) =>
+                                  prev === opDropdownKey ? null : prev,
+                                )
+                              }
+                              onValueChange={(next) => {
+                                if (
+                                  next === "contains_any" ||
+                                  next === "contains_all" ||
+                                  next === "excludes_any"
+                                ) {
+                                  updateKeywordRow(row.key, (r) => ({ ...r, operator: next }));
+                                }
+                                setOpenDropdownKey(null);
+                              }}
+                              theme={theme}
+                            />
+                          </View>
+
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={t("triggers.filterRemoveCondition")}
+                            onPress={() => removeKeywordRow(row.key)}
+                            style={[
+                              styles.removeConditionBtn,
+                              {
+                                backgroundColor: theme.colors.surface0,
+                                borderColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+                          </Pressable>
+                        </View>
+
+                        <KeywordTokenInput
+                          keywords={row.keywords}
+                          draft={row.draft}
+                          isExclude={isExclude}
+                          placeholder={t("triggers.filterKeywordInputPlaceholder")}
+                          morePlaceholder={t("triggers.filterKeywordInputMorePlaceholder")}
+                          addLabel={t("triggers.filterAddKeywordAction")}
+                          removeLabelFor={(keyword) =>
+                            t("triggers.filterRemoveKeyword", { keyword })
+                          }
+                          theme={theme}
+                          onDraftChange={(next) =>
+                            updateKeywordRow(row.key, (r) => ({ ...r, draft: next }))
+                          }
+                          onCommitTokens={(tokens) =>
+                            updateKeywordRow(row.key, (r) => ({
+                              ...r,
+                              keywords: mergeKeywordTokens(r.keywords, tokens),
+                            }))
+                          }
+                          onRemoveKeyword={(idx) =>
+                            updateKeywordRow(row.key, (r) => ({
+                              ...r,
+                              keywords: r.keywords.filter((_, i) => i !== idx),
+                            }))
+                          }
+                        />
+                      </View>
+                    );
+                  })}
+                </View>
+              )}
+
+              {keywordRows.length < TRIGGER_MAX_KEYWORD_CONDITIONS ? (
+                <View style={styles.addConditionRow}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => addKeywordRow("contains_any")}
+                    style={[
+                      styles.addConditionBtn,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.accent,
+                      },
+                    ]}
+                  >
+                    <Icon name="Plus" size={12} color={theme.colors.accent} />
+                    <Text
+                      style={{
+                        color: theme.colors.accent,
+                        fontSize: fontSizeSm,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {t("triggers.filterAddIncludeCondition")}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => addKeywordRow("excludes_any")}
+                    style={[
+                      styles.addConditionBtn,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.statusDanger,
+                      },
+                    ]}
+                  >
+                    <Icon name="Minus" size={12} color={theme.colors.statusDanger} />
+                    <Text
+                      style={{
+                        color: theme.colors.statusDanger,
+                        fontSize: fontSizeSm,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {t("triggers.filterAddExcludeCondition")}
+                    </Text>
+                  </Pressable>
+                </View>
               ) : null}
+            </View>
+          </>
+        ) : null}
+      </SettingsCard>
 
-              <SettingsRow label={t("triggers.filterFromLabel")}>
-                <TextInput
-                  value={fromContains}
-                  onChangeText={setFromContains}
-                  placeholder={t("triggers.filterFromPlaceholder")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  style={[
-                    styles.textInput,
-                    {
-                      color: theme.colors.foreground,
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                      fontSize: fontSizeSm,
-                    },
-                  ]}
-                />
-              </SettingsRow>
+      {/* Step 3: THEN — Agent Prompt Instructions */}
+      <SettingsCard>
+        <View
+          style={[
+            styles.sectionStepHeader,
+            { borderBottomColor: theme.colors.border },
+          ]}
+        >
+          <View
+            style={[
+              styles.stepBadge,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.accent,
+              },
+            ]}
+          >
+            <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "700" }}>
+              {t("triggers.sectionThenBadge")}
+            </Text>
+          </View>
+          <Text
+            style={{
+              flex: 1,
+              color: theme.colors.foreground,
+              fontSize: fontSizeSm + 1,
+              fontWeight: "600",
+            }}
+          >
+            {t("triggers.sectionThenTitle")}
+          </Text>
+        </View>
 
-              <SettingsRow label={t("triggers.filterSubjectLabel")}>
-                <TextInput
-                  value={subjectContains}
-                  onChangeText={setSubjectContains}
-                  placeholder={t("triggers.filterSubjectPlaceholder")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  style={[
-                    styles.textInput,
-                    {
-                      color: theme.colors.foreground,
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                      fontSize: fontSizeSm,
-                    },
-                  ]}
-                />
-              </SettingsRow>
-            </>
-          ) : null}
-        </SettingsCard>
+        <SettingsRow
+          label={t("triggers.promptLabel")}
+          hint={t("triggers.promptHint", { vars: TEMPLATE_VARS_TEXT })}
+        >
+          <TextInput
+            value={prompt}
+            onChangeText={(text) => {
+              setPrompt(text);
+              if (errorText) setErrorText(null);
+            }}
+            multiline
+            numberOfLines={4}
+            placeholder={t("triggers.promptPlaceholder")}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={[
+              styles.promptInput,
+              {
+                color: theme.colors.foreground,
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.border,
+                fontSize: fontSizeSm,
+              },
+            ]}
+          />
+        </SettingsRow>
+      </SettingsCard>
 
         {/* Collapsible Advanced Options */}
         <SettingsCard>
@@ -3139,5 +3780,130 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 6,
     overflow: "hidden",
+  },
+  sectionStepHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+  },
+  stepBadge: {
+    borderWidth: 1,
+    borderRadius: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  keywordBuilderSection: {
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    gap: 10,
+  },
+  keywordBuilderHeader: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  logicSegmented: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderWidth: 1,
+    borderRadius: 6,
+    padding: 2,
+    gap: 2,
+  },
+  logicSegBtn: {
+    borderRadius: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  conditionRowsList: {
+    gap: 8,
+  },
+  conditionRowCard: {
+    borderWidth: 1,
+    borderRadius: 7,
+    padding: 9,
+    gap: 8,
+  },
+  conditionSelectsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  conditionSelectsRowCompact: {
+    flexWrap: "wrap",
+  },
+  conditionSelectCell: {
+    flex: 1,
+    minWidth: 120,
+  },
+  removeConditionBtn: {
+    borderWidth: 1,
+    borderRadius: 6,
+    padding: 7,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  tokenBox: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    gap: 6,
+  },
+  tokenChipWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 5,
+  },
+  keywordChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderWidth: 1,
+    borderRadius: 5,
+    paddingLeft: 7,
+    paddingRight: 5,
+    paddingVertical: 3,
+  },
+  keywordChipRemove: {
+    padding: 1,
+  },
+  tokenInputRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  tokenTextInput: {
+    flex: 1,
+    minHeight: 24,
+    paddingHorizontal: 2,
+    paddingVertical: 2,
+  },
+  tokenAddBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    borderRadius: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+  },
+  addConditionRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  addConditionBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
   },
 });

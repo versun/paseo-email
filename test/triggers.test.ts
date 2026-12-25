@@ -61,11 +61,18 @@ import {
   TRIGGER_RULE_TEMPLATES,
 } from "../shared/settings";
 import {
+  matchesKeywordCondition,
   matchesTriggerRule,
+  mergeKeywordTokens,
+  normalizeKeywordConditions,
+  parseKeywordTokens,
   pruneTriggerRuns,
   renderTriggerUserPrompt,
   resolveAllowedEmailToolNames,
   resolveEffectiveTriggerActions,
+  resolveTriggerKeywordConditions,
+  ruleUsesBodyKeywordFilter,
+  summarizeTriggerKeywordFilters,
 } from "../shared/triggers";
 
 function makeMessage(overrides: Partial<MessageSummary> = {}): MessageSummary {
@@ -4474,6 +4481,426 @@ test("EmailTriggerEngine supports provider-only override, preferred primary, thi
     assert.ok(pickerSrc.includes("paseo.providers.listModes"));
   } finally {
     engine.dispose();
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Multi-keyword Include / Exclude Conditions & When-If-Then Rule Builder
+// ---------------------------------------------------------------------------
+
+test("parseKeywordTokens and mergeKeywordTokens handle delimiters, batch paste, and dedupe", () => {
+  assert.deepEqual(
+    parseKeywordTokens("发票, 账单，Invoice;\n收据\r\n  weekly report  ； 账单 "),
+    ["发票", "账单", "Invoice", "收据", "weekly report"],
+  );
+  assert.deepEqual(parseKeywordTokens("  ,,, \n\r  "), []);
+
+  const merged = mergeKeywordTokens(
+    ["Invoice", "账单"],
+    ["invoice", "收据", "  账单  ", "Receipt"],
+  );
+  assert.deepEqual(merged, ["Invoice", "账单", "收据", "Receipt"]);
+
+  const capped = mergeKeywordTokens(["a", "b"], ["c", "d", "e"], 3);
+  assert.deepEqual(capped, ["a", "b", "c"]);
+});
+
+test("resolveTriggerKeywordConditions and summarizeTriggerKeywordFilters preserve legacy compatibility", () => {
+  // Legacy single-string filters adapt cleanly into contains_any conditions
+  const legacyFilter = {
+    accountIds: [],
+    fromContains: "acme.io",
+    subjectContains: "invoice",
+  };
+  assert.deepEqual(resolveTriggerKeywordConditions(legacyFilter), [
+    { field: "from", operator: "contains_any", keywords: ["acme.io"] },
+    { field: "subject", operator: "contains_any", keywords: ["invoice"] },
+  ]);
+  assert.deepEqual(summarizeTriggerKeywordFilters(legacyFilter), {
+    conditionCount: 2,
+    includeCount: 2,
+    excludeCount: 0,
+    logic: "all",
+  });
+
+  // Structured conditions normalize, drop empty rows, and summarize include/exclude counts
+  const structuredFilter = {
+    accountIds: [],
+    keywordLogic: "any" as const,
+    keywordConditions: [
+      { field: "from" as const, operator: "contains_any" as const, keywords: ["@stripe.com", "@aliyun.com"] },
+      { field: "subject" as const, operator: "contains_all" as const, keywords: ["发票", "12月"] },
+      { field: "subject_or_body" as const, operator: "excludes_any" as const, keywords: ["广告", "退订"] },
+      { field: "body" as const, operator: "contains_any" as const, keywords: [] },
+    ],
+  };
+  assert.equal(resolveTriggerKeywordConditions(structuredFilter).length, 3);
+  assert.deepEqual(summarizeTriggerKeywordFilters(structuredFilter), {
+    conditionCount: 3,
+    includeCount: 4,
+    excludeCount: 2,
+    logic: "any",
+  });
+});
+
+test("matchesTriggerRule evaluates multi-keyword contains_any, contains_all, excludes_any across fields and logic", () => {
+  const globalCtx = { aiToolsEnabled: true, aiAllowedAccountIds: [] as string[] };
+  const invoiceMsg = makeMessage({
+    from: { name: "Stripe Billing", address: "billing@stripe.com" },
+    subject: "December Invoice #42",
+    snippet: "Your monthly receipt is ready. Thank you for subscribing.",
+  });
+  const promoInvoiceMsg = makeMessage({
+    from: { name: "Stripe Promo", address: "billing@stripe.com" },
+    subject: "December Invoice #42 - Special Discount",
+    snippet: "Click here to unsubscribe from promotional offers.",
+  });
+
+  // 1. Default keywordLogic ("all"): sender contains_any AND subject contains_all AND body excludes_any
+  const ruleAll = makeRule({
+    filter: {
+      accountIds: [],
+      keywordLogic: "all",
+      keywordConditions: [
+        { field: "from", operator: "contains_any", keywords: ["@stripe.com", "@paddle.com"] },
+        { field: "subject", operator: "contains_all", keywords: ["december", "invoice"] },
+        { field: "body", operator: "excludes_any", keywords: ["unsubscribe", "退订"] },
+      ],
+    },
+  });
+
+  assert.equal(
+    matchesTriggerRule(ruleAll, { event: "on_receive", source: "sync_receive", message: invoiceMsg }, globalCtx),
+    true,
+  );
+  assert.equal(
+    matchesTriggerRule(ruleAll, { event: "on_receive", source: "sync_receive", message: promoInvoiceMsg }, globalCtx),
+    false,
+  );
+
+  // 2. subject_or_body matches keywords appearing in either subject or snippet
+  assert.equal(
+    matchesKeywordCondition(
+      { field: "subject_or_body", operator: "contains_all", keywords: ["invoice", "receipt"] },
+      invoiceMsg,
+    ),
+    true,
+  );
+  assert.equal(
+    matchesKeywordCondition(
+      { field: "subject_or_body", operator: "excludes_any", keywords: ["discount", "退订"] },
+      promoInvoiceMsg,
+    ),
+    false,
+  );
+
+  // 3. Top-level keywordLogic "any" (OR across condition rows)
+  const ruleAny = makeRule({
+    filter: {
+      accountIds: [],
+      keywordLogic: "any",
+      keywordConditions: [
+        { field: "from", operator: "contains_any", keywords: ["@vip-client.com"] },
+        { field: "body", operator: "contains_any", keywords: ["monthly receipt", "账单"] },
+      ],
+    },
+  });
+  assert.equal(
+    matchesTriggerRule(ruleAny, { event: "on_receive", source: "sync_receive", message: invoiceMsg }, globalCtx),
+    true,
+  );
+  assert.equal(
+    matchesTriggerRule(
+      ruleAny,
+      {
+        event: "on_receive",
+        source: "sync_receive",
+        message: makeMessage({
+          from: { address: "random@example.org" },
+          subject: "Hello",
+          snippet: "Nothing special",
+        }),
+      },
+      globalCtx,
+    ),
+    false,
+  );
+
+  // 4. Full bodyText matching catches keywords far past the 120-char snippet (e.g. footer unsubscribe)
+  const longEmailBody = `${"Introductory greeting and account update details. ".repeat(6)}\nInvoice #9981\nClick here to unsubscribe or 退订.`;
+  const truncatedMsg = makeMessage({
+    from: { address: "billing@stripe.com" },
+    subject: "Monthly Statement",
+    snippet: longEmailBody.slice(0, 119) + "…",
+  });
+  assert.equal(ruleUsesBodyKeywordFilter(ruleAll), true);
+  assert.equal(
+    ruleUsesBodyKeywordFilter(
+      makeRule({
+        filter: {
+          accountIds: [],
+          keywordConditions: [{ field: "subject", operator: "contains_any", keywords: ["Invoice"] }],
+        },
+      }),
+    ),
+    false,
+  );
+  assert.equal(
+    matchesKeywordCondition(
+      { field: "body", operator: "contains_any", keywords: ["Invoice #9981"] },
+      truncatedMsg,
+      longEmailBody,
+    ),
+    true,
+  );
+  assert.equal(
+    matchesKeywordCondition(
+      { field: "subject_or_body", operator: "excludes_any", keywords: ["退订", "unsubscribe"] },
+      truncatedMsg,
+      longEmailBody,
+    ),
+    false,
+  );
+});
+
+test("EmailTriggerEngine.saveRule persists normalized keywordConditions and migrates legacy filters cleanly", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-kw-save-"));
+  const service = new EmailService({ dataDir: dir });
+  const engine = new EmailTriggerEngine({
+    service,
+    getAiConfig: () => ({
+      aiToolsEnabled: true,
+      aiPermissionMode: "draft_only",
+      aiAllowBackgroundAgents: false,
+      aiAllowedAccountIds: [],
+    }),
+  });
+
+  try {
+    // 1. Create rule with legacy single-string filter
+    const legacySaved = await engine.saveRule({
+      name: "Legacy Filter Rule",
+      enabled: true,
+      event: "on_receive",
+      includeRemoteSync: false,
+      filter: {
+        accountIds: [],
+        fromContains: "legacy@example.com",
+        subjectContains: "alert",
+      },
+      prompt: "Handle alert",
+      executionMode: "safe_triage",
+      allowedActions: ["flag"],
+      sessionMode: "fresh",
+      autoArchive: true,
+      stopOnMatch: false,
+      allowCascade: false,
+      notifyPolicy: "on_error",
+      timeoutSeconds: 180,
+    });
+    assert.equal(legacySaved.filter.fromContains, "legacy@example.com");
+    assert.equal(legacySaved.filter.subjectContains, "alert");
+
+    // 2. Edit via structured keywordConditions -> normalizes tokens & drops legacy fields
+    const upgraded = await engine.saveRule({
+      ...legacySaved,
+      filter: {
+        accountIds: [],
+        keywordLogic: "all",
+        keywordConditions: [
+          { field: "from", operator: "contains_any", keywords: [" legacy@example.com ", "LEGACY@example.com", "@ops.io"] },
+          { field: "subject_or_body", operator: "excludes_any", keywords: ["promo", "广告"] },
+          { field: "body", operator: "contains_any", keywords: [] },
+        ],
+      },
+    });
+    assert.equal(upgraded.filter.fromContains, undefined);
+    assert.equal(upgraded.filter.subjectContains, undefined);
+    assert.equal(upgraded.filter.keywordLogic, "all");
+    assert.deepEqual(upgraded.filter.keywordConditions, [
+      { field: "from", operator: "contains_any", keywords: ["legacy@example.com", "@ops.io"] },
+      { field: "subject_or_body", operator: "excludes_any", keywords: ["promo", "广告"] },
+    ]);
+
+    // 3. Clearing keywordConditions to [] removes keyword filter fields completely
+    const cleared = await engine.saveRule({
+      ...upgraded,
+      filter: {
+        accountIds: [],
+        keywordConditions: [],
+      },
+    });
+    assert.equal(cleared.filter.keywordConditions, undefined);
+    assert.equal(cleared.filter.keywordLogic, undefined);
+    assert.equal(cleared.filter.fromContains, undefined);
+    assert.equal(cleared.filter.subjectContains, undefined);
+
+    // 4. Schema validation checks & When-If-Then UI invariants
+    const parsedInput = TriggerRuleInputSchema.parse({
+      name: "Schema Check",
+      event: "on_receive",
+      prompt: "Triage",
+      filter: {
+        accountIds: [],
+        keywordLogic: "any",
+        keywordConditions: [
+          { field: "body", operator: "excludes_any", keywords: ["广告", "退订"] },
+        ],
+      },
+    });
+    assert.equal(parsedInput.filter.keywordLogic, "any");
+    assert.equal(normalizeKeywordConditions(parsedInput.filter.keywordConditions ?? []).length, 1);
+
+    const rootDir = fileURLToPath(new URL("..", import.meta.url).href);
+    const automationsSrc = await readFile(join(rootDir, "client/AutomationsModal.tsx"), "utf8");
+    assert.ok(automationsSrc.includes('t("triggers.sectionWhenBadge")'));
+    assert.ok(automationsSrc.includes('t("triggers.sectionIfBadge")'));
+    assert.ok(automationsSrc.includes('t("triggers.sectionThenBadge")'));
+    assert.ok(automationsSrc.includes("function KeywordTokenInput("));
+    assert.ok(automationsSrc.includes("summarizeTriggerKeywordFilters(rule.filter)"));
+    assert.ok(automationsSrc.includes('t("triggers.tagKeywordsInclude"'));
+    assert.ok(automationsSrc.includes('t("triggers.tagKeywordsExclude"'));
+    assert.ok(automationsSrc.includes("parseKeywordTokens"));
+    const tokenInputStart = automationsSrc.indexOf("function KeywordTokenInput(");
+    const tokenInputEnd = automationsSrc.indexOf("interface AutomationRuleEditorViewProps");
+    assert.ok(tokenInputStart >= 0 && tokenInputEnd > tokenInputStart);
+    assert.equal(
+      automationsSrc.slice(tokenInputStart, tokenInputEnd).includes("onBlur="),
+      false,
+      "KeywordTokenInput must not commit chips onBlur to avoid mousedown layout jumps",
+    );
+  } finally {
+    engine.dispose();
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("EmailTriggerEngine matches body and subject_or_body keywords against full cached local body text", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-kw-fullbody-"));
+  const service = new EmailService({ dataDir: dir });
+
+  try {
+    await service.storage.saveAccount({
+      id: "acc-1",
+      name: "Work",
+      email: "me@example.com",
+      color: "#3b82f6",
+      presetId: "custom",
+      receiveProtocol: "imap",
+      receiveHost: "imap.example.com",
+      receivePort: 993,
+      receiveSecurity: "tls",
+      smtpHost: "smtp.example.com",
+      smtpPort: 465,
+      smtpSecurity: "tls",
+      username: "me@example.com",
+      password: "secret",
+      lastSyncAt: "2026-12-23T00:00:00.000Z",
+      lastError: null,
+      createdAt: "2026-12-23T00:00:00.000Z",
+    });
+
+    const padding = "This is a standard notification header with plenty of introductory text. ".repeat(4);
+    const keepBody = `${padding}\nAttached is your special-invoice-code-777 for accounting.`;
+    const excludedBody = `${padding}\nAttached is your special-invoice-code-777.\nFooter: click here to 退订.`;
+
+    const keepMsg = makeMessage({
+      id: "imap:INBOX:101",
+      subject: "Notification A",
+      snippet: keepBody.slice(0, 119) + "…",
+    });
+    const excludedMsg = makeMessage({
+      id: "imap:INBOX:102",
+      subject: "Notification B",
+      snippet: excludedBody.slice(0, 119) + "…",
+    });
+
+    await service.storage.mutateAccountIndex("acc-1", (idx) => {
+      idx.messages.push(keepMsg, excludedMsg);
+    });
+    await service.storage.saveMessageBody(
+      "acc-1",
+      keepMsg.id,
+      {
+        text: keepBody,
+        html: null,
+        attachments: [],
+        hasExternalImages: false,
+        externalImageOrigins: [],
+      },
+      [],
+    );
+    await service.storage.saveMessageBody(
+      "acc-1",
+      excludedMsg.id,
+      {
+        text: excludedBody,
+        html: null,
+        attachments: [],
+        hasExternalImages: false,
+        externalImageOrigins: [],
+      },
+      [],
+    );
+
+    const mock = createMockPaseo();
+    const engine = new EmailTriggerEngine({
+      service,
+      getAiConfig: () => ({
+        aiToolsEnabled: true,
+        aiPermissionMode: "draft_only",
+        aiAllowBackgroundAgents: false,
+        aiAllowedAccountIds: [],
+      }),
+      serverPaseo: mock.paseo,
+    });
+
+    try {
+      await engine.saveRule({
+        name: "Full Body Invoice Without Unsubscribe",
+        enabled: true,
+        event: "on_receive",
+        includeRemoteSync: false,
+        filter: {
+          accountIds: [],
+          keywordLogic: "all",
+          keywordConditions: [
+            { field: "body", operator: "contains_any", keywords: ["special-invoice-code-777"] },
+            { field: "subject_or_body", operator: "excludes_any", keywords: ["退订"] },
+          ],
+        },
+        prompt: "Process invoice",
+        executionMode: "safe_triage",
+        allowedActions: ["flag"],
+        sessionMode: "fresh",
+        autoArchive: true,
+        providerModel: "claude/claude-haiku-4-5",
+        stopOnMatch: false,
+        allowCascade: false,
+        notifyPolicy: "silent",
+        timeoutSeconds: 180,
+      });
+
+      const claimed = await engine.claimReceiveBatch({
+        accountId: "acc-1",
+        accountName: "Work",
+        messages: [keepMsg, excludedMsg],
+        shouldNotify: false,
+      });
+      assert.deepEqual([...claimed], [keepMsg.id]);
+
+      await engine.waitForIdle();
+      const st = await engine.getState();
+      assert.equal(st.runs.length, 1);
+      assert.equal(st.runs[0]?.messageId, keepMsg.id);
+      assert.equal(st.runs[0]?.status, "completed");
+    } finally {
+      engine.dispose();
+    }
+  } finally {
     service.dispose();
     await rm(dir, { recursive: true, force: true });
   }

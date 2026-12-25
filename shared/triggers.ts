@@ -4,7 +4,10 @@ import type {
   StoredFolder,
   TriggerAction,
   TriggerEventType,
+  TriggerFilter,
   TriggerFlagChange,
+  TriggerKeywordCondition,
+  TriggerKeywordLogic,
   TriggerRule,
   TriggerRunRecord,
 } from "./contracts";
@@ -12,6 +15,190 @@ import type {
 export const TRIGGER_HISTORY_MAX_AGE_DAYS = 30;
 export const TRIGGER_HISTORY_MAX_ENTRIES = 500;
 export const TRIGGER_MAX_CASCADE_DEPTH = 1;
+export const TRIGGER_MAX_KEYWORD_CONDITIONS = 20;
+export const TRIGGER_MAX_KEYWORDS_PER_CONDITION = 50;
+export const TRIGGER_MAX_KEYWORD_LENGTH = 200;
+
+/**
+ * Splits a raw keyword string (supports single entry or batch paste separated
+ * by commas, Chinese commas, semicolons, or newlines) into trimmed tokens.
+ */
+export function parseKeywordTokens(raw: string): string[] {
+  if (!raw) return [];
+  const parts = raw.split(/[,，;；\r\n]+/);
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const trimmed = part.trim().slice(0, TRIGGER_MAX_KEYWORD_LENGTH);
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(trimmed);
+  }
+  return result;
+}
+
+/**
+ * Appends incoming keywords onto an existing list with case-insensitive
+ * deduplication and per-condition capacity enforcement.
+ */
+export function mergeKeywordTokens(
+  existing: readonly string[],
+  incoming: readonly string[],
+  maxCount: number = TRIGGER_MAX_KEYWORDS_PER_CONDITION,
+): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string) => {
+    const trimmed = value.trim().slice(0, TRIGGER_MAX_KEYWORD_LENGTH);
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key) || result.length >= maxCount) return;
+    seen.add(key);
+    result.push(trimmed);
+  };
+  for (const item of existing) add(item);
+  for (const item of incoming) add(item);
+  return result;
+}
+
+/**
+ * Normalizes structured keyword conditions by trimming/deduplicating tokens,
+ * dropping empty condition rows, and capping the total number of rows.
+ */
+export function normalizeKeywordConditions(
+  conditions: readonly TriggerKeywordCondition[],
+): TriggerKeywordCondition[] {
+  const normalized: TriggerKeywordCondition[] = [];
+  for (const cond of conditions) {
+    if (normalized.length >= TRIGGER_MAX_KEYWORD_CONDITIONS) break;
+    const keywords = mergeKeywordTokens([], cond.keywords);
+    if (keywords.length === 0) continue;
+    normalized.push({
+      field: cond.field,
+      operator: cond.operator ?? "contains_any",
+      keywords,
+    });
+  }
+  return normalized;
+}
+
+/**
+ * Resolves effective keyword conditions from a rule filter, seamlessly
+ * adapting legacy `fromContains` / `subjectContains` fields when structured
+ * `keywordConditions` is absent.
+ */
+export function resolveTriggerKeywordConditions(
+  filter: TriggerFilter,
+): TriggerKeywordCondition[] {
+  if (filter.keywordConditions !== undefined) {
+    return normalizeKeywordConditions(filter.keywordConditions);
+  }
+  const legacy: TriggerKeywordCondition[] = [];
+  const fromFilter = filter.fromContains?.trim();
+  if (fromFilter) {
+    legacy.push({
+      field: "from",
+      operator: "contains_any",
+      keywords: [fromFilter],
+    });
+  }
+  const subjectFilter = filter.subjectContains?.trim();
+  if (subjectFilter) {
+    legacy.push({
+      field: "subject",
+      operator: "contains_any",
+      keywords: [subjectFilter],
+    });
+  }
+  return legacy;
+}
+
+export interface TriggerKeywordFilterSummary {
+  conditionCount: number;
+  includeCount: number;
+  excludeCount: number;
+  logic: TriggerKeywordLogic;
+}
+
+/**
+ * Computes compact counts for rule cards and editor headers.
+ */
+export function summarizeTriggerKeywordFilters(
+  filter: TriggerFilter,
+): TriggerKeywordFilterSummary {
+  const conditions = resolveTriggerKeywordConditions(filter);
+  let includeCount = 0;
+  let excludeCount = 0;
+  for (const cond of conditions) {
+    if (cond.operator === "excludes_any") {
+      excludeCount += cond.keywords.length;
+    } else {
+      includeCount += cond.keywords.length;
+    }
+  }
+  return {
+    conditionCount: conditions.length,
+    includeCount,
+    excludeCount,
+    logic: filter.keywordLogic ?? "all",
+  };
+}
+
+/**
+ * Returns true when a rule's effective keyword conditions inspect the email body
+ * (`body` or `subject_or_body`), signaling the engine to load cached local body text.
+ */
+export function ruleUsesBodyKeywordFilter(rule: TriggerRule): boolean {
+  return resolveTriggerKeywordConditions(rule.filter).some(
+    (cond) => cond.field === "body" || cond.field === "subject_or_body",
+  );
+}
+
+/**
+ * Evaluates a single zero-token keyword condition against a MessageSummary and
+ * optional full local body text (falling back to `message.snippet` when absent).
+ */
+export function matchesKeywordCondition(
+  condition: TriggerKeywordCondition,
+  message: MessageSummary,
+  bodyText?: string,
+): boolean {
+  const tokens = condition.keywords
+    .map((kw) => kw.trim().toLowerCase())
+    .filter((kw) => kw.length > 0);
+  if (tokens.length === 0) return true;
+
+  const effectiveBody =
+    bodyText && bodyText.trim().length > 0 ? bodyText : (message.snippet ?? "");
+
+  let haystack = "";
+  switch (condition.field) {
+    case "from":
+      haystack = `${message.from.name ?? ""} ${message.from.address}`.toLowerCase();
+      break;
+    case "subject":
+      haystack = (message.subject ?? "").toLowerCase();
+      break;
+    case "body":
+      haystack = effectiveBody.toLowerCase();
+      break;
+    case "subject_or_body":
+      haystack = `${message.subject ?? ""}\n${effectiveBody}`.toLowerCase();
+      break;
+  }
+
+  switch (condition.operator) {
+    case "contains_all":
+      return tokens.every((kw) => haystack.includes(kw));
+    case "excludes_any":
+      return !tokens.some((kw) => haystack.includes(kw));
+    case "contains_any":
+    default:
+      return tokens.some((kw) => haystack.includes(kw));
+  }
+}
 
 const MODE_RANK: Record<AiPermissionMode, number> = {
   read_only: 0,
@@ -102,6 +289,7 @@ export interface TriggerMatchEvent {
   event: TriggerEventType;
   source: "sync_receive" | "local_ui" | "agent_tool" | "remote_sync";
   message: MessageSummary;
+  bodyText?: string;
   previousFolder?: StoredFolder;
   previousMailbox?: string;
   flagChanges?: readonly Exclude<TriggerFlagChange, "any">[];
@@ -172,18 +360,18 @@ export function matchesTriggerRule(
     }
   }
 
-  const fromFilter = rule.filter.fromContains?.trim().toLowerCase();
-  if (fromFilter) {
-    const hay = `${event.message.from.name ?? ""} ${event.message.from.address}`.toLowerCase();
-    if (!hay.includes(fromFilter)) {
-      return false;
-    }
-  }
-
-  const subjectFilter = rule.filter.subjectContains?.trim().toLowerCase();
-  if (subjectFilter) {
-    const hay = (event.message.subject ?? "").toLowerCase();
-    if (!hay.includes(subjectFilter)) {
+  const keywordConditions = resolveTriggerKeywordConditions(rule.filter);
+  if (keywordConditions.length > 0) {
+    const logic = rule.filter.keywordLogic ?? "all";
+    const matched =
+      logic === "any"
+        ? keywordConditions.some((cond) =>
+            matchesKeywordCondition(cond, event.message, event.bodyText),
+          )
+        : keywordConditions.every((cond) =>
+            matchesKeywordCondition(cond, event.message, event.bodyText),
+          );
+    if (!matched) {
       return false;
     }
   }

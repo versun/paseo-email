@@ -33,9 +33,11 @@ import {
 } from "../shared/provider-models";
 import {
   matchesTriggerRule,
+  normalizeKeywordConditions,
   renderTriggerUserPrompt,
   resolveAllowedEmailToolNames,
   resolveEffectiveTriggerActions,
+  ruleUsesBodyKeywordFilter,
   TRIGGER_MAX_CASCADE_DEPTH,
   type TriggerMatchEvent,
 } from "../shared/triggers";
@@ -394,10 +396,12 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
     const claimedMessages: MessageSummary[] = [];
     let anyNonSilentMatchedRule = false;
     for (const msg of capped) {
+      const bodyText = await this.loadBodyTextIfNeeded(rules, "on_receive", msg);
       const matchEv: TriggerMatchEvent = {
         event: "on_receive",
         source: "sync_receive",
         message: msg,
+        ...(bodyText ? { bodyText } : {}),
       };
       const matching = rules.filter((rule) =>
         matchesTriggerRule(rule, matchEv, {
@@ -497,6 +501,31 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
     }
 
     return new Set(claimedMessages.map((m) => m.id));
+  }
+
+  private async loadLocalMessageBodyText(
+    accountId: string,
+    messageId: string,
+  ): Promise<string | undefined> {
+    try {
+      const body = await this.service.storage.loadMessageBody(accountId, messageId);
+      const text = body?.text?.trim();
+      return text ? text : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async loadBodyTextIfNeeded(
+    rules: readonly TriggerRule[],
+    eventType: TriggerRule["event"],
+    msg: MessageSummary,
+  ): Promise<string | undefined> {
+    const needsBody = rules.some(
+      (rule) => rule.enabled && rule.event === eventType && ruleUsesBodyKeywordFilter(rule),
+    );
+    if (!needsBody) return undefined;
+    return this.loadLocalMessageBodyText(msg.accountId, msg.id);
   }
 
   private armBatchDeadlineTimer(batch: DeferredReceiveBatch): void {
@@ -1182,6 +1211,17 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
       const preserveReuseId = canPreserveReuse ? existing?.reuseAgentId ?? null : null;
       const preserveReuseSig = canPreserveReuse ? existing?.reuseSessionSignature ?? null : null;
 
+      const normalizedKeywordConditions =
+        input.filter.keywordConditions !== undefined
+          ? normalizeKeywordConditions(input.filter.keywordConditions)
+          : undefined;
+      const legacyFromContains =
+        normalizedKeywordConditions === undefined ? input.filter.fromContains?.trim() : undefined;
+      const legacySubjectContains =
+        normalizedKeywordConditions === undefined
+          ? input.filter.subjectContains?.trim()
+          : undefined;
+
       const rule: TriggerRule = {
         id: existing?.id ?? input.id ?? `trg_${randomUUID().slice(0, 12)}`,
         name: input.name.trim(),
@@ -1197,12 +1237,14 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
           ...(input.event === "on_flag_change" && input.filter.flagChange
             ? { flagChange: input.filter.flagChange }
             : {}),
-          ...(input.filter.fromContains?.trim()
-            ? { fromContains: input.filter.fromContains.trim() }
+          ...(normalizedKeywordConditions && normalizedKeywordConditions.length > 0
+            ? {
+                keywordLogic: input.filter.keywordLogic ?? "all",
+                keywordConditions: normalizedKeywordConditions,
+              }
             : {}),
-          ...(input.filter.subjectContains?.trim()
-            ? { subjectContains: input.filter.subjectContains.trim() }
-            : {}),
+          ...(legacyFromContains ? { fromContains: legacyFromContains } : {}),
+          ...(legacySubjectContains ? { subjectContains: legacySubjectContains } : {}),
         },
         prompt: input.prompt.trim(),
         executionMode: effectiveExecutionMode,
@@ -1456,14 +1498,16 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
       const enqueuedAt = Date.now();
       const matchedEntries: Array<{ msg: MessageSummary; matchEv: TriggerMatchEvent; nonSilent: boolean }> = [];
       for (const msg of capped) {
+        const bodyText = await this.loadBodyTextIfNeeded(rules, "on_receive", msg);
         const matchEv: TriggerMatchEvent = {
           event: "on_receive",
           source: origin.source,
           message: msg,
         };
+        const matchEvWithBody: TriggerMatchEvent = bodyText ? { ...matchEv, bodyText } : matchEv;
         const matching = rules.filter((rule) => {
           if (originRuleId && rule.id === originRuleId) return false;
-          return matchesTriggerRule(rule, matchEv, {
+          return matchesTriggerRule(rule, matchEvWithBody, {
             aiToolsEnabled: aiConfig.aiToolsEnabled,
             aiAllowedAccountIds: aiConfig.aiAllowedAccountIds,
           });
@@ -1498,14 +1542,16 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
     }
 
     if (event.type === "on_sent") {
+      const bodyText = await this.loadBodyTextIfNeeded(rules, "on_sent", event.message);
       const matchEv: TriggerMatchEvent = {
         event: "on_sent",
         source: origin.source,
         message: event.message,
       };
+      const matchEvWithBody: TriggerMatchEvent = bodyText ? { ...matchEv, bodyText } : matchEv;
       const matching = rules.filter((rule) => {
         if (originRuleId && rule.id === originRuleId) return false;
-        return matchesTriggerRule(rule, matchEv, {
+        return matchesTriggerRule(rule, matchEvWithBody, {
           aiToolsEnabled: aiConfig.aiToolsEnabled,
           aiAllowedAccountIds: aiConfig.aiAllowedAccountIds,
         });
@@ -1531,6 +1577,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
     }
 
     if (event.type === "on_move") {
+      const bodyText = await this.loadBodyTextIfNeeded(rules, "on_move", event.after);
       const matchEv: TriggerMatchEvent = {
         event: "on_move",
         source: origin.source,
@@ -1538,9 +1585,10 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
         previousFolder: event.before.folder,
         previousMailbox: event.before.remoteMailbox,
       };
+      const matchEvWithBody: TriggerMatchEvent = bodyText ? { ...matchEv, bodyText } : matchEv;
       const matching = rules.filter((rule) => {
         if (originRuleId && rule.id === originRuleId) return false;
-        return matchesTriggerRule(rule, matchEv, {
+        return matchesTriggerRule(rule, matchEvWithBody, {
           aiToolsEnabled: aiConfig.aiToolsEnabled,
           aiAllowedAccountIds: aiConfig.aiAllowedAccountIds,
         });
@@ -1572,15 +1620,17 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
     }
 
     if (event.type === "on_flag_change") {
+      const bodyText = await this.loadBodyTextIfNeeded(rules, "on_flag_change", event.after);
       const matchEv: TriggerMatchEvent = {
         event: "on_flag_change",
         source: origin.source,
         message: event.after,
         flagChanges: event.flagChanges,
       };
+      const matchEvWithBody: TriggerMatchEvent = bodyText ? { ...matchEv, bodyText } : matchEv;
       const matching = rules.filter((rule) => {
         if (originRuleId && rule.id === originRuleId) return false;
-        return matchesTriggerRule(rule, matchEv, {
+        return matchesTriggerRule(rule, matchEvWithBody, {
           aiToolsEnabled: aiConfig.aiToolsEnabled,
           aiAllowedAccountIds: aiConfig.aiAllowedAccountIds,
         });
@@ -1713,6 +1763,8 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
     const msgKey = triageMessageKey(job.accountId, job.messageId);
     try {
       const { config, rules } = await this.service.storage.loadTriggersStore();
+      let loadedBodyText: string | undefined;
+      let bodyTextLoaded = false;
 
       for (const rule of rules) {
         if (this.disposed) break;
@@ -1733,9 +1785,20 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
         const latestMsg = idx.messages.find((m) => m.id === job.messageId);
         if (!latestMsg) break;
 
+        if (
+          !bodyTextLoaded &&
+          rule.enabled &&
+          rule.event === job.initialEvent.event &&
+          ruleUsesBodyKeywordFilter(rule)
+        ) {
+          bodyTextLoaded = true;
+          loadedBodyText = await this.loadLocalMessageBodyText(job.accountId, job.messageId);
+        }
+
         const currentEvent: TriggerMatchEvent = {
           ...job.initialEvent,
           message: latestMsg,
+          ...(loadedBodyText ? { bodyText: loadedBodyText } : {}),
         };
 
         const matched = matchesTriggerRule(rule, currentEvent, {
