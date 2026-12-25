@@ -1,11 +1,22 @@
-import { type PluginHostProps, useRpc } from "@getpaseo/plugin/client";
+import {
+  type PluginHostProps,
+  useAgent,
+  useAgents,
+  useComposers,
+  usePaseo,
+  useRpc,
+  useSubscription,
+  useWorkspace,
+} from "@getpaseo/plugin/client";
 import { copyText, HtmlFrame, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
+  emailAttachmentSource,
   exportMessageRpc,
   getAttachmentRpc,
+  getEmailAttachmentItemRpc,
   getMessageRawRpc,
   type AttachmentMeta,
   type MailFormat,
@@ -152,6 +163,115 @@ export interface MoveFolderOption {
   isCustom?: boolean;
 }
 
+/**
+ * One message's translation. While it is pending the parts fill in as chunks finish, and
+ * `revision` counts the results received so far.
+ */
+export interface MessageTranslation {
+  status: "pending" | "done";
+  language: string;
+  revision: number;
+  subject: string | null;
+  html: string | null;
+  text: string | null;
+  truncated: boolean;
+  failed: boolean;
+}
+
+const FORWARD_AGENT_LIMIT = 20;
+
+function ForwardAgentRow({
+  agentId,
+  theme,
+  onPress,
+}: {
+  agentId: string;
+  theme: PluginHostProps["theme"];
+  onPress: (agentId: string) => void;
+}) {
+  const { t } = useEmailTranslation();
+  const agent = useAgent(agentId);
+  const workspaceName = useWorkspace(agent?.workspaceId ?? "", (workspace) => workspace.name);
+  if (!agent) return null;
+  const fontSizeSm = theme.fontSize?.sm ?? 12;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={() => onPress(agent.id)}
+      style={({ pressed }) => [
+        styles.exportMenuItem,
+        pressed && { backgroundColor: theme.colors.surface2 },
+      ]}
+    >
+      <Icon
+        name="Bot"
+        size={14}
+        color={agent.status === "running" ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+      <View style={styles.forwardAgentText}>
+        <Text
+          numberOfLines={1}
+          style={{ fontSize: fontSizeSm, fontWeight: "500", color: theme.colors.foreground }}
+        >
+          {agent.title || t("mail.forwardToAgentUntitled")}
+        </Text>
+        {workspaceName ? (
+          <Text
+            numberOfLines={1}
+            style={{ fontSize: fontSizeSm - 1, color: theme.colors.foregroundMuted }}
+          >
+            {workspaceName}
+          </Text>
+        ) : null}
+      </View>
+    </Pressable>
+  );
+}
+
+/** Offers a new agent that copies the provider, model and workspace of the most recent one. */
+function ForwardNewAgentRow({
+  templateAgentId,
+  theme,
+  onPress,
+}: {
+  templateAgentId: string;
+  theme: PluginHostProps["theme"];
+  onPress: (target: { workspaceId: string; provider: string }) => void;
+}) {
+  const { t } = useEmailTranslation();
+  const template = useAgent(templateAgentId);
+  const workspaceName = useWorkspace(template?.workspaceId ?? "", (workspace) => workspace.name);
+  if (!template) return null;
+  const fontSizeSm = theme.fontSize?.sm ?? 12;
+  const provider = template.model ? `${template.provider}/${template.model}` : template.provider;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={() => onPress({ workspaceId: template.workspaceId, provider })}
+      style={({ pressed }) => [
+        styles.exportMenuItem,
+        pressed && { backgroundColor: theme.colors.surface2 },
+      ]}
+    >
+      <Icon name="Plus" size={14} color={theme.colors.accent} />
+      <View style={styles.forwardAgentText}>
+        <Text
+          numberOfLines={1}
+          style={{ fontSize: fontSizeSm, fontWeight: "600", color: theme.colors.foreground }}
+        >
+          {t("mail.forwardToNewAgent")}
+        </Text>
+        <Text
+          numberOfLines={1}
+          style={{ fontSize: fontSizeSm - 1, color: theme.colors.foregroundMuted }}
+        >
+          {workspaceName ? `${provider} · ${workspaceName}` : provider}
+        </Text>
+      </View>
+    </Pressable>
+  );
+}
+
 interface MailDetailProps {
   message: MessageDetail | null;
   loading: boolean;
@@ -182,6 +302,12 @@ interface MailDetailProps {
     target: { folder: StoredFolder; remoteMailbox?: string; label: string },
   ) => void;
   isSmtpOnlyAccount?: boolean;
+  /** AI email skills are on and this message's account is allowed for agents. */
+  canUseEmailAi?: boolean;
+  /** This message's translation into the current target language, if one is running or done. */
+  translation?: MessageTranslation | null;
+  onTranslate?: (message: MessageDetail) => void;
+  onCancelTranslation?: (message: MessageDetail) => void;
 }
 
 export function MailDetail({
@@ -211,12 +337,18 @@ export function MailDetail({
   moveOptions,
   onMoveToFolder,
   isSmtpOnlyAccount = false,
+  canUseEmailAi = false,
+  translation = null,
+  onTranslate,
+  onCancelTranslation,
 }: MailDetailProps) {
   const { t, locale } = useEmailTranslation();
   const toast = useToast();
   const getAttachment = useRpc(getAttachmentRpc);
   const getMessageRaw = useRpc(getMessageRawRpc);
   const exportMessage = useRpc(exportMessageRpc);
+  const getEmailAttachmentItem = useRpc(getEmailAttachmentItemRpc);
+  const paseo = usePaseo();
 
   const messageKey = message ? `${message.accountId}:${message.id}` : null;
 
@@ -233,6 +365,19 @@ export function MailDetail({
   const [fullEmlMessageKey, setFullEmlMessageKey] = useState<string | null>(null);
   const [confirmDeleteMessageKey, setConfirmDeleteMessageKey] = useState<string | null>(null);
   const [moveMenuMessageKey, setMoveMenuMessageKey] = useState<string | null>(null);
+  const [agentMenuMessageKey, setAgentMenuMessageKey] = useState<string | null>(null);
+  const [agentBtnX, setAgentBtnX] = useState(0);
+  const [forwardAgentId, setForwardAgentId] = useState<string | null>(null);
+  const [originalShownMessageKey, setOriginalShownMessageKey] = useState<string | null>(null);
+  // The translation on screen, complete or filled in so far; the button switches back to the original
+  const shownTranslation =
+    translation &&
+    (translation.subject || translation.html || translation.text) &&
+    originalShownMessageKey !== messageKey
+      ? translation
+      : null;
+  const bodyHtml = shownTranslation?.html ?? message?.html;
+  const bodyText = shownTranslation?.text ?? message?.text;
   const [privacyModalState, setPrivacyModalState] = useState<{
     messageKey: string;
     initialSection?: PrivacySectionKey;
@@ -275,7 +420,14 @@ export function MailDetail({
   const confirmDeleteForever = messageKey !== null && confirmDeleteMessageKey === messageKey;
   const moveMenuOpen =
     hasActionableMoveOptions && messageKey !== null && moveMenuMessageKey === messageKey;
-  const anyActionMenuOpen = moveMenuOpen;
+  const agentMenuOpen =
+    canUseEmailAi && messageKey !== null && agentMenuMessageKey === messageKey;
+  const anyActionMenuOpen = moveMenuOpen || agentMenuOpen;
+  const forwardAgents = useAgents({
+    where: (agent) => !agent.background && agent.status !== "closed",
+    orderBy: ["lastActivityAt", "desc"],
+  }).slice(0, FORWARD_AGENT_LIMIT);
+  const forwardComposer = useComposers({ agentId: forwardAgentId ?? "" })[0];
   const privacyModalOpen =
     messageKey !== null && privacyModalState?.messageKey === messageKey;
   const privacyModalInitialSection = privacyModalOpen
@@ -300,6 +452,7 @@ export function MailDetail({
     setFullEmlMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
     setConfirmDeleteMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
     setMoveMenuMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
+    setAgentMenuMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
     setPrivacyModalState((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setPendingLinkConfirm((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setAttachmentsOverride((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
@@ -343,11 +496,19 @@ export function MailDetail({
 
   const handleToggleMoveMenu = useCallback(() => {
     if (!messageKey) return;
+    setAgentMenuMessageKey(null);
     setMoveMenuMessageKey((prev) => (prev === messageKey ? null : messageKey));
+  }, [messageKey]);
+
+  const handleToggleAgentMenu = useCallback(() => {
+    if (!messageKey) return;
+    setMoveMenuMessageKey(null);
+    setAgentMenuMessageKey((prev) => (prev === messageKey ? null : messageKey));
   }, [messageKey]);
 
   const handleCloseActionMenus = useCallback(() => {
     setMoveMenuMessageKey(null);
+    setAgentMenuMessageKey(null);
   }, []);
 
   const handleToggleAttachments = useCallback(() => {
@@ -492,6 +653,50 @@ export function MailDetail({
     },
   });
 
+  const forwardToAgentMutation = useMutation({
+    mutationFn: async (input: {
+      accountId: string;
+      id: string;
+      composer: NonNullable<typeof forwardComposer>;
+    }) => {
+      const { item } = await getEmailAttachmentItem({ accountId: input.accountId, id: input.id });
+      input.composer.addAttachment({ sourceId: emailAttachmentSource.id, item });
+      await input.composer.focus();
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  const createForwardAgentMutation = useMutation({
+    mutationFn: async (input: { workspaceId: string; provider: string; title: string }) =>
+      paseo.workspaces.ref(input.workspaceId).agents.create({
+        config: { provider: input.provider },
+        title: input.title,
+      }),
+    onSuccess: (agent) => setForwardAgentId(agent.id),
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : String(err));
+    },
+  });
+
+  // A picked agent resolves to its composer on a later render (a new agent once the client
+  // learns of it); attach there, once.
+  const forwardToAgent = forwardToAgentMutation.mutate;
+  useEffect(() => {
+    if (!forwardAgentId) return;
+    if (!forwardComposer) {
+      const timer = setTimeout(() => {
+        setForwardAgentId(null);
+        toast.error(t("mail.forwardToAgentUnavailable"));
+      }, 10000);
+      return () => clearTimeout(timer);
+    }
+    setForwardAgentId(null);
+    if (!message) return;
+    forwardToAgent({ accountId: message.accountId, id: message.id, composer: forwardComposer });
+  }, [forwardAgentId, forwardComposer, message, forwardToAgent, toast, t]);
+
   const printMutation = useMutation({
     mutationFn: async (input: {
       detail: MessageDetail;
@@ -540,9 +745,10 @@ export function MailDetail({
     });
   }, [message, printMutation, allowImages, blockTrackers, blockTrackingLinks, locale]);
 
+  // A translated body is prepared exactly like the original: same sanitizing and image blocking
   const preparedHtml = useMemo(() => {
-    if (!message?.html) return null;
-    return prepareEmailHtmlDocument(message.html, theme.colors, {
+    if (!bodyHtml || !message) return null;
+    return prepareEmailHtmlDocument(bodyHtml, theme.colors, {
       showImages: allowImages,
       allowInlineImages: true,
       blockTrackers,
@@ -550,7 +756,7 @@ export function MailDetail({
       senderDomain: message.from.address,
     });
   }, [
-    message?.html,
+    bodyHtml,
     message?.from.address,
     theme.colors,
     allowImages,
@@ -570,8 +776,8 @@ export function MailDetail({
   );
 
   const plainTextSegments = useMemo(
-    () => (message?.text ? splitPlainTextWithUrls(message.text) : []),
-    [message?.text],
+    () => (bodyText ? splitPlainTextWithUrls(bodyText) : []),
+    [bodyText],
   );
 
   const senderDomain = useMemo(
@@ -586,7 +792,11 @@ export function MailDetail({
   const effectiveExternalImageOrigins = preparedHtml?.externalImageOrigins ?? [];
   const hasHtml = Boolean(htmlDocument) && Boolean(HtmlFrame);
   const effectiveFormat: MailFormat =
-    selectedFormat === "eml" ? "eml" : selectedFormat === "html" && hasHtml ? "html" : "txt";
+    selectedFormat === "eml"
+      ? "eml"
+      : (selectedFormat === "html" || shownTranslation?.html) && hasHtml
+        ? "html"
+        : "txt";
 
   const activePrivacyReport: EmailPrivacyReport | null =
     effectiveFormat === "html"
@@ -912,6 +1122,110 @@ export function MailDetail({
                   theme={theme}
                   onPress={() => onForward(message)}
                 />
+                {canUseEmailAi && (
+                  <View
+                    onLayout={(e) => setAgentBtnX(e.nativeEvent.layout.x)}
+                    style={styles.exportWrap}
+                  >
+                    <HeaderActionButton
+                      icon="Bot"
+                      trailingIcon="ChevronDown"
+                      label={t("mail.forwardToAgent")}
+                      showLabel={showActionLabels}
+                      active={agentMenuOpen}
+                      disabled={
+                        forwardToAgentMutation.isPending ||
+                        createForwardAgentMutation.isPending ||
+                        forwardAgentId !== null
+                      }
+                      theme={theme}
+                      onPress={handleToggleAgentMenu}
+                    />
+                    {agentMenuOpen && (
+                      <View
+                        style={[
+                          styles.exportDropdown,
+                          styles.forwardAgentDropdown,
+                          actionBarWidth > 0 && agentBtnX + 240 > actionBarWidth
+                            ? styles.exportDropdownRight
+                            : styles.exportDropdownLeft,
+                          {
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        {forwardAgents.length === 0 ? (
+                          <Text
+                            style={[
+                              styles.forwardAgentEmpty,
+                              { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
+                            ]}
+                          >
+                            {t("mail.forwardToAgentEmpty")}
+                          </Text>
+                        ) : (
+                          <ScrollView style={styles.moveDropdownScroll}>
+                            <ForwardNewAgentRow
+                              templateAgentId={forwardAgents[0].id}
+                              theme={theme}
+                              onPress={(target) => {
+                                setAgentMenuMessageKey(null);
+                                createForwardAgentMutation.mutate({
+                                  ...target,
+                                  title: message.subject,
+                                });
+                              }}
+                            />
+                            <View
+                              style={[
+                                styles.exportMenuDivider,
+                                { backgroundColor: theme.colors.border },
+                              ]}
+                            />
+                            {forwardAgents.map((agentRef) => (
+                              <ForwardAgentRow
+                                key={agentRef.key}
+                                agentId={agentRef.id}
+                                theme={theme}
+                                onPress={(agentId) => {
+                                  setAgentMenuMessageKey(null);
+                                  setForwardAgentId(agentId);
+                                }}
+                              />
+                            ))}
+                          </ScrollView>
+                        )}
+                      </View>
+                    )}
+                  </View>
+                )}
+                {canUseEmailAi && (
+                  <HeaderActionButton
+                    icon={
+                      translation?.status === "pending"
+                        ? "X"
+                        : shownTranslation
+                          ? "Undo2"
+                          : "Languages"
+                    }
+                    label={
+                      translation?.status === "pending"
+                        ? t("mail.translating")
+                        : shownTranslation
+                          ? t("mail.showOriginal")
+                          : t("mail.translate")
+                    }
+                    showLabel={showActionLabels}
+                    theme={theme}
+                    onPress={() => {
+                      if (translation?.status === "pending") onCancelTranslation?.(message);
+                      else if (shownTranslation) setOriginalShownMessageKey(messageKey);
+                      else if (translation) setOriginalShownMessageKey(null);
+                      else onTranslate?.(message);
+                    }}
+                  />
+                )}
               </>
             )}
 
@@ -1189,7 +1503,7 @@ export function MailDetail({
               flexShrink: 1,
             }}
           >
-            {message.subject || t("mail.noSubject")}
+            {shownTranslation?.subject || message.subject || t("mail.noSubject")}
           </Text>
         </View>
 
@@ -1680,9 +1994,22 @@ export function MailDetail({
         style={styles.scroll}
         contentContainerStyle={{ padding: compact ? 14 : 20 }}
       >
+        {translation?.status === "pending" ||
+        shownTranslation?.failed ||
+        shownTranslation?.truncated ? (
+          <Text
+            style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm, marginBottom: 12 }}
+          >
+            {translation?.status === "pending"
+              ? t("mail.translating")
+              : shownTranslation?.failed
+                ? t("mail.translationPartFailed")
+                : t("mail.translationTruncated")}
+          </Text>
+        ) : null}
         {effectiveFormat === "html" && htmlDocument ? (
           <HtmlFrame
-            key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}-${blockTrackingLinks ? "nolnk" : "lnk"}`}
+            key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}-${blockTrackingLinks ? "nolnk" : "lnk"}-${shownTranslation ? `translated${shownTranslation.revision}` : "original"}`}
             html={htmlDocument}
             csp={
               allowImages && effectiveExternalImageOrigins.length > 0
@@ -1804,7 +2131,7 @@ export function MailDetail({
                     segment.value
                   ),
                 )
-              : message.text || ""}
+              : bodyText || ""}
           </Text>
         )}
       </ScrollView>
@@ -2014,6 +2341,17 @@ const styles = StyleSheet.create({
   },
   moveDropdown: {
     minWidth: 196,
+  },
+  forwardAgentDropdown: {
+    width: 240,
+  },
+  forwardAgentText: {
+    flex: 1,
+    minWidth: 0,
+  },
+  forwardAgentEmpty: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
   },
   moveDropdownScroll: {
     maxHeight: 260,

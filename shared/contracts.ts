@@ -3,6 +3,7 @@ import {
   defineRpc,
   defineSettings,
   defineSubscription,
+  PluginAttachmentItemSchema,
   PluginAttachmentSearchPayloadSchema,
 } from "@getpaseo/plugin";
 import { z } from "zod";
@@ -230,6 +231,10 @@ export const EmailSettings = defineSettings({
     aiPermissionMode: AiPermissionModeSchema.default("draft_only"),
     aiAllowBackgroundAgents: z.boolean().default(false),
     aiAllowedAccountIds: z.array(SafeAccountIdSchema).default([]),
+    /** `provider/model` for the hidden translation agent; empty means translation is not set up. */
+    translationModel: z.string().max(200).default(""),
+    /** Language to translate into, as the user names it; empty means the app language. */
+    translationLanguage: z.string().max(64).default(""),
   }),
 });
 
@@ -520,6 +525,33 @@ export const searchEmailAttachmentsRpc = defineRpc({
   output: PluginAttachmentSearchPayloadSchema,
 });
 
+export const getEmailAttachmentItemRpc = defineRpc({
+  name: "email.attachments.snapshot",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+    id: z.string().min(1),
+  }),
+  output: z.object({ item: PluginAttachmentItemSchema }),
+});
+
+// A translation outlasts the 30 s a plugin RPC may take, so starting one returns at once and the
+// outcome arrives as a "translation" event on `email.events`.
+export const startTranslationRpc = defineRpc({
+  name: "email.messages.translate.start",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+    id: z.string().min(1),
+    targetLanguage: z.string().min(1).max(64),
+  }),
+  output: z.object({ ok: z.boolean() }),
+});
+
+export const cancelTranslationRpc = defineRpc({
+  name: "email.messages.translate.cancel",
+  input: z.object({ accountId: SafeAccountIdSchema, id: z.string().min(1) }),
+  output: z.object({ ok: z.boolean() }),
+});
+
 export const emailAttachmentSource = defineAttachmentSource({
   id: "email-messages",
   title: "Email",
@@ -539,8 +571,24 @@ export const RemoteOpKindSchema = z.enum([
 export type RemoteOpKind = z.infer<typeof RemoteOpKindSchema>;
 
 export const EmailEventSchema = z.object({
-  type: z.enum(["updated", "syncStart", "syncEnd", "newMail", "remoteOpFailed"]),
+  type: z.enum(["updated", "syncStart", "syncEnd", "newMail", "remoteOpFailed", "translation"]),
   accountId: z.string().optional(),
+  messageId: z.string().optional(),
+  targetLanguage: z.string().optional(),
+  /**
+   * Set on a "translation" event that carries a result; a failed one carries `error` instead.
+   * `pending` marks a partial result: more events follow until one comes without it.
+   */
+  translation: z
+    .object({
+      subject: z.string().nullable(),
+      html: z.string().nullable(),
+      text: z.string().nullable(),
+      truncated: z.boolean(),
+      failed: z.boolean(),
+      pending: z.boolean(),
+    })
+    .optional(),
   unreadCount: z.number().int().nonnegative().optional(),
   op: RemoteOpKindSchema.optional(),
   subject: z.string().optional(),
@@ -548,6 +596,8 @@ export const EmailEventSchema = z.object({
   targetFolder: StoredFolderSchema.optional(),
   targetMailbox: z.string().optional(),
   error: z.string().optional(),
+  /** A "translation" event of a translation that was cancelled; it carries no result or error. */
+  cancelled: z.boolean().optional(),
 });
 export type EmailSubscriptionEvent = z.infer<typeof EmailEventSchema>;
 

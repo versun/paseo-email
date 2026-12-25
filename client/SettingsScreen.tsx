@@ -1,6 +1,7 @@
 import {
   type PluginHostProps,
   type PluginSurfaceProps,
+  usePaseo,
   useRpc,
   useSettings,
 } from "@getpaseo/plugin/client";
@@ -48,6 +49,13 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
   const toast = useToast();
   const fetchState = useRpc(listStateRpc);
   const settings = useSettings(EmailSettings);
+  const paseo = usePaseo();
+  const providersQuery = useQuery({
+    queryKey: ["email", "translationModels"],
+    queryFn: () => paseo.providers.snapshot(),
+    staleTime: 60_000,
+  });
+
   const stateQuery = useQuery({
     queryKey: ["email", "state"],
     queryFn: () => fetchState({}),
@@ -58,6 +66,7 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
   const [customMode, setCustomMode] = useState(false);
   const [customInput, setCustomInput] = useState("10");
   const [customError, setCustomError] = useState<string | null>(null);
+  const [languageInput, setLanguageInput] = useState<string | null>(null);
 
   const readyMinutes = settings.status === "ready" ? settings.values.syncIntervalMinutes : null;
 
@@ -270,6 +279,34 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
       isAccountsLoading || isAccountsError,
     );
   const aiControlsDisabled = settings.saving || !values.aiToolsEnabled;
+  // The language is saved when the field is left or submitted, not on every keystroke
+  const applyTranslationLanguage = () => {
+    const next = languageInput?.trim();
+    setLanguageInput(null);
+    if (next === undefined || next === values.translationLanguage || aiControlsDisabled) return;
+    void persist({ ...values, translationLanguage: next });
+  };
+  const translationModelOptions = [
+    { label: t("settings.translationModelNone"), value: "" },
+    ...(providersQuery.data?.entries ?? [])
+      .filter((entry) => entry.enabled)
+      .flatMap((entry) =>
+        (entry.models ?? [])
+          .filter((model) => model.isSelectable !== false && !model.legacy)
+          // The models the host chose to show; an unset or empty list shows them all
+          .filter((model) => !entry.shownModels?.length || entry.shownModels.includes(model.id))
+          .map((model) => ({
+            label: `${entry.label ?? entry.provider} · ${model.label}`,
+            value: `${entry.provider}/${model.id}`,
+          })),
+      ),
+  ];
+  if (!translationModelOptions.some((option) => option.value === values.translationModel)) {
+    translationModelOptions.push({
+      label: values.translationModel,
+      value: values.translationModel,
+    });
+  }
   const aiAllowedAccountsHint =
     hasStaleEmptyWhitelist && accounts.length === 0
       ? t("settings.aiAllowedAccountsStaleWarning")
@@ -543,6 +580,45 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
               void persist({ ...values, aiAllowBackgroundAgents: next });
             }}
           />
+
+          <SettingsSelect
+            label={t("settings.translationModel")}
+            hint={t("settings.translationModelHint")}
+            value={values.translationModel}
+            options={translationModelOptions}
+            disabled={aiControlsDisabled}
+            onValueChange={(next) => {
+              if (aiControlsDisabled || next === values.translationModel) return;
+              void persist({ ...values, translationModel: next });
+            }}
+          />
+
+          <SettingsRow
+            label={t("settings.translationLanguage")}
+            hint={t("settings.translationLanguageHint")}
+          >
+            <TextInput
+              value={languageInput ?? values.translationLanguage}
+              onChangeText={setLanguageInput}
+              onBlur={applyTranslationLanguage}
+              onSubmitEditing={applyTranslationLanguage}
+              maxLength={64}
+              placeholder={t("settings.translationLanguagePlaceholder")}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              editable={!aiControlsDisabled}
+              style={[
+                styles.customInput,
+                {
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  fontSize: fontSizeBase,
+                  width: 160,
+                  textAlign: "left",
+                },
+              ]}
+            />
+          </SettingsRow>
 
           <SettingsRow
             label={t("settings.aiAllowedAccounts")}

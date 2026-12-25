@@ -1,8 +1,9 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { EmailAgentTools } from "./server/agent-tools";
+import { EmailAgentTools, type MessageTranslationResult } from "./server/agent-tools";
 import { EmailService } from "./server/service";
 import {
   batchMessagesRpc,
+  cancelTranslationRpc,
   deleteAccountRpc,
   deleteMessageRpc,
   emailEventsSub,
@@ -11,6 +12,7 @@ import {
   emptyTrashRpc,
   exportMessageRpc,
   getAttachmentRpc,
+  getEmailAttachmentItemRpc,
   getMessageRawRpc,
   getMessageRpc,
   listAccountMailboxesRpc,
@@ -20,6 +22,7 @@ import {
   saveDraftRpc,
   searchEmailAttachmentsRpc,
   sendEmailRpc,
+  startTranslationRpc,
   syncAccountsRpc,
   testAccountRpc,
   updateMessageRpc,
@@ -42,6 +45,7 @@ export default function contribute(server: PluginServerContext) {
         aiPermissionMode: state.values.aiPermissionMode,
         aiAllowBackgroundAgents: state.values.aiAllowBackgroundAgents,
         aiAllowedAccountIds: state.values.aiAllowedAccountIds,
+        translationModel: state.values.translationModel,
       });
     } else {
       agentTools.configure({ aiToolsEnabled: false });
@@ -125,6 +129,68 @@ export default function contribute(server: PluginServerContext) {
     agentTools.searchAttachments(input.query),
   );
 
+  server.handle(getEmailAttachmentItemRpc, async (input) => ({
+    item: await agentTools.getAttachmentItem(input.accountId, input.id),
+  }));
+
+  // One running translation per message and target language; its outcome goes out as an
+  // `email.events` event. A cancelled one leaves the map at once, so a new start is not ignored.
+  const translations = new Map<
+    string,
+    { accountId: string; id: string; controller: AbortController }
+  >();
+  server.handle(startTranslationRpc, (input, { paseo }) => {
+    const key = JSON.stringify([input.accountId, input.id, input.targetLanguage]);
+    if (translations.has(key)) return { ok: true };
+    const controller = new AbortController();
+    translations.set(key, { accountId: input.accountId, id: input.id, controller });
+    const outcome = { accountId: input.accountId, messageId: input.id };
+    // A cancelled job says nothing more, so it cannot touch what a new start put in its place
+    const emitResult = (result: MessageTranslationResult, pending: boolean) => {
+      if (controller.signal.aborted) return;
+      service.emit({
+        type: "translation",
+        ...outcome,
+        targetLanguage: input.targetLanguage,
+        translation: { ...result, pending },
+      });
+    };
+    void agentTools
+      .translateMessage(
+        paseo,
+        input.accountId,
+        input.id,
+        input.targetLanguage,
+        controller.signal,
+        (partial) => emitResult(partial, true),
+      )
+      .then(
+        (result) => emitResult(result, false),
+        (error: unknown) =>
+          service.emit({
+            type: "translation",
+            ...outcome,
+            targetLanguage: input.targetLanguage,
+            ...(controller.signal.aborted
+              ? { cancelled: true }
+              : { error: error instanceof Error ? error.message : String(error) }),
+          }),
+      )
+      .finally(() => {
+        if (translations.get(key)?.controller === controller) translations.delete(key);
+      });
+    return { ok: true };
+  });
+
+  server.handle(cancelTranslationRpc, (input) => {
+    for (const [key, entry] of translations) {
+      if (entry.accountId !== input.accountId || entry.id !== input.id) continue;
+      translations.delete(key);
+      entry.controller.abort();
+    }
+    return { ok: true };
+  });
+
   server.handle(emailEventsSub, (_input, context) => {
     const unsubscribe = service.subscribe((event) => {
       void context.push(event).catch(() => {});
@@ -133,6 +199,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    for (const { controller } of translations.values()) controller.abort();
     stopAgentTools();
     stopSettings();
     service.dispose();

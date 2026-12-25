@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
 import test from "node:test";
 import { fileURLToPath, URL } from "node:url";
-import { PluginAttachmentSearchPayloadSchema } from "@getpaseo/plugin";
+import { PluginAttachmentItemSchema, PluginAttachmentSearchPayloadSchema } from "@getpaseo/plugin";
 import type {
   AgentToolContext,
   AgentToolDefinition,
@@ -19,11 +19,14 @@ import contributeServer from "../index.server";
 import {
   EmailAgentTools,
   buildEmailPrivacySummary,
+  chunkTranslationPieces,
   isPathInsideDir,
+  replaceVisibleHtmlText,
   resolveSafePathWithinBase,
   sanitizeEmailBodyForAi,
   sanitizeHeaderTextForAi,
   stripHtmlToSafePlainText,
+  translationModeId,
 } from "../server/agent-tools";
 import {
   computeNextAiAllowedAccountIds,
@@ -1652,6 +1655,8 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
     aiPermissionMode: "draft_only",
     aiAllowBackgroundAgents: false,
     aiAllowedAccountIds: [],
+    translationModel: "",
+    translationLanguage: "",
   });
 
   const valid = EmailSettings.schema.parse({
@@ -9764,6 +9769,123 @@ test("MailDetail and SelectedMessagesPane action toolbars order Move/Spam, Mark 
   );
 });
 
+test("MailDetail puts Send to agent right after Forward, inside the non-draft branch", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const src = await readFile(join(rootDir, "client/MailDetail.tsx"), "utf8");
+  const start = src.indexOf("style={styles.actionBar}");
+  const end = src.indexOf("/* Full-width wrapping Subject row */", start);
+  assert.ok(start > 0 && end > start, "failed to locate actionBar block");
+  const bar = src.slice(start, end);
+  const idxDraft = bar.indexOf("{isDraft ? (");
+  const idxForward = bar.indexOf('icon="Forward"');
+  const idxAgent = bar.indexOf("{canUseEmailAi && (");
+  const idxArchive = bar.indexOf('icon="Archive"');
+  assert.ok(idxDraft >= 0 && idxForward > idxDraft, "Forward must be in the non-draft branch");
+  assert.ok(idxAgent > idxForward, "Send to agent must follow Forward");
+  assert.ok(idxArchive > idxAgent, "Send to agent must come before Archive");
+});
+
+test("the translation model list follows the host's shown models", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const src = await readFile(join(rootDir, "client/SettingsScreen.tsx"), "utf8");
+  assert.ok(src.includes("entry.shownModels.includes(model.id)"));
+});
+
+test("MailDetail puts Translate after Send to agent, before Archive, inside the non-draft branch", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const src = await readFile(join(rootDir, "client/MailDetail.tsx"), "utf8");
+  const start = src.indexOf("style={styles.actionBar}");
+  const end = src.indexOf("/* Full-width wrapping Subject row */", start);
+  assert.ok(start > 0 && end > start, "failed to locate actionBar block");
+  const bar = src.slice(start, end);
+  const idxDraft = bar.indexOf("{isDraft ? (");
+  const idxAgent = bar.indexOf("{canUseEmailAi && (");
+  const idxTranslate = bar.indexOf('"Languages"');
+  const idxArchive = bar.indexOf('icon="Archive"');
+  assert.ok(idxDraft >= 0 && idxAgent > idxDraft, "the AI buttons must be in the non-draft branch");
+  assert.ok(idxTranslate > idxAgent, "Translate must follow Send to agent");
+  assert.ok(idxArchive > idxTranslate, "Translate must come before Archive");
+  assert.ok(
+    bar.lastIndexOf("{canUseEmailAi && (", idxTranslate) > idxAgent,
+    "Translate must sit in its own canUseEmailAi gate",
+  );
+});
+
+test("email.attachments.snapshot returns the search result's snapshot and refuses disallowed accounts and disabled AI", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-ai-snapshot-"));
+  const service = new EmailService({ dataDir });
+  try {
+    const mk = (id: string, host: string) =>
+      service.saveAccount({
+        id,
+        name: id,
+        email: `me@${host}`,
+        password: "pw",
+        receiveProtocol: "imap",
+        receiveHost: `imap.${host}`,
+        receivePort: 993,
+        receiveSecurity: "tls",
+        smtpHost: `smtp.${host}`,
+        smtpPort: 465,
+        smtpSecurity: "tls",
+        skipVerify: true,
+      });
+    const allowed = await mk("work", "work.example");
+    const other = await mk("personal", "personal.example");
+    for (const [acc, id] of [
+      [allowed, "imap:INBOX:1"],
+      [other, "imap:INBOX:2"],
+    ] as const) {
+      await service.storage.mutateAccountIndex(acc.id, (idx) => {
+        idx.messages.push({
+          id,
+          accountId: acc.id,
+          folder: "inbox",
+          subject: "Roadmap",
+          from: { address: `a@${acc.id}.example` },
+          to: [{ address: `me@${acc.id}.example` }],
+          date: "2026-12-18T08:30:00.000Z",
+          snippet: "Roadmap notes",
+          read: false,
+          starred: false,
+          hasAttachments: false,
+          attachmentCount: 0,
+        });
+      });
+      await service.storage.saveMessageBody(acc.id, id, {
+        text: "Roadmap notes for review.",
+        html: "",
+        attachments: [],
+        hasExternalImages: false,
+        externalImageOrigins: [],
+      });
+    }
+    const agentTools = new EmailAgentTools(service, {
+      aiToolsEnabled: true,
+      aiPermissionMode: "draft_only",
+      aiAllowedAccountIds: [allowed.id],
+    });
+
+    const searched = await agentTools.searchAttachments("Roadmap");
+    assert.equal(searched.items.length, 1);
+    const picked = await agentTools.getAttachmentItem(allowed.id, "imap:INBOX:1");
+    assert.deepEqual(picked, searched.items[0]);
+    await assert.rejects(
+      agentTools.getAttachmentItem(other.id, "imap:INBOX:2"),
+      /not in the AI allowed accounts list/,
+    );
+
+    agentTools.configure({ aiToolsEnabled: false });
+    await assert.rejects(
+      agentTools.getAttachmentItem(allowed.id, "imap:INBOX:1"),
+      /AI email skills are disabled/,
+    );
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
 // ============================================================================
 // AI Email Skills Tests
 // ============================================================================
@@ -10785,6 +10907,95 @@ test("email_get_message strips hidden prompt-injection HTML, wraps untrusted con
   }
 });
 
+// Permission modes as providers list them: some give a tier, some give nothing
+const providerModes: Record<string, Array<{ id: string; colorTier?: string; isUnattended?: boolean }>> = {
+  safe: [
+    { id: "plan", colorTier: "planning" },
+    { id: "ask", colorTier: "safe" },
+    { id: "edit", colorTier: "moderate" },
+    { id: "bypass", colorTier: "dangerous", isUnattended: true },
+  ],
+  // Tiers but no safe one: the host's middle tier is the provider's default permissions
+  tieredOnly: [
+    { id: "auto", colorTier: "moderate" },
+    { id: "full", colorTier: "dangerous", isUnattended: true },
+  ],
+  // No tier information at all, the risky mode first
+  untiered: [{ id: "full" }, { id: "guard" }],
+  // Explicitly attended without a tier
+  attended: [
+    { id: "full", isUnattended: true },
+    { id: "guard", isUnattended: false },
+  ],
+  dangerousAttended: [{ id: "full", colorTier: "dangerous", isUnattended: false }],
+  unattendedOnly: [{ id: "go", isUnattended: true }],
+  moderateUnattended: [{ id: "go", colorTier: "moderate", isUnattended: true }],
+  noModes: [],
+};
+const hostProviders = {
+  listModes: async (provider: string) =>
+    provider in providerModes
+      ? { provider, modes: providerModes[provider] }
+      : { provider, error: "unknown" },
+};
+
+test("a translation agent gets only a mode the provider's list shows to ask first", async () => {
+  const pick = (model: string) =>
+    translationModeId({ providers: hostProviders } as never, model);
+  assert.equal(await pick("safe/m"), "ask");
+  assert.equal(await pick("attended/m"), "guard");
+  assert.equal(await pick("tieredOnly/m"), "auto");
+  // A list that does not say is refused, not guessed, so the risky first mode is never taken
+  for (const provider of ["untiered", "dangerousAttended", "unattendedOnly", "moderateUnattended", "noModes"]) {
+    await assert.rejects(pick(`${provider}/m`), /no permission mode that asks/);
+  }
+  await assert.rejects(pick("nope/m"), /Cannot read the permission modes of nope: unknown/);
+});
+
+test("a translation agent gets no email tools even when background agents may use them", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-ai-translation-hook-"));
+  const service = new EmailService({ dataDir });
+  try {
+    const agentTools = new EmailAgentTools(service);
+    const capture = createHookCaptureServer();
+    agentTools.install(capture.server);
+    agentTools.configure({
+      aiToolsEnabled: true,
+      aiPermissionMode: "draft_only",
+      aiAllowBackgroundAgents: true,
+    });
+    const other = await capture.invokeOpenBefore(makeMockSessionOpenRequest({ background: true }));
+    assert.ok(other && other.tools.length > 0);
+    const translation = await capture.invokeOpenBefore(
+      makeMockSessionOpenRequest({
+        background: true,
+        labels: { "paseo-email.translation": "1" },
+      }),
+    );
+    assert.equal(translation, undefined);
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("a cancelled translation leaves the server at once and a client ignores its event", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url));
+  const server = await readFile(join(rootDir, "index.server.ts"), "utf8");
+  // One running translation per message and language; cancel frees the slot before the job ends
+  assert.ok(server.includes("JSON.stringify([input.accountId, input.id, input.targetLanguage])"));
+  assert.ok(/translations\.delete\(key\);\s*entry\.controller\.abort\(\)/.test(server));
+  // The job that ends later removes only its own entry and sends nothing after a cancel
+  assert.ok(server.includes("translations.get(key)?.controller === controller"));
+  assert.ok(server.includes("if (controller.signal.aborted) return;"));
+  assert.ok(server.includes("{ cancelled: true }"));
+  const screen = await readFile(join(rootDir, "client/EmailScreen.tsx"), "utf8");
+  assert.ok(screen.includes("event.cancelled"));
+  assert.ok(!screen.includes("Translation was cancelled"));
+  // Moving to another message or leaving the screen cancels the one still running
+  assert.ok(/return \(\) => \{\s*if \(translationsRef\.current\[key\]\?\.status !== "pending"\) return;/.test(screen));
+});
+
 test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadSchema and enforces AI settings", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-ai-att-source-"));
   const service = new EmailService({ dataDir });
@@ -10881,8 +11092,294 @@ test("searchEmailAttachmentsRpc payload satisfies PluginAttachmentSearchPayloadS
     assert.ok(validated.items[0].text.includes("Launch checklist ready for review."));
     assert.ok(!validated.items[0].text.includes("Hidden injection"));
 
+    // A single message picked in the mail view yields the same snapshot as its search result
+    const picked = await agentTools.getAttachmentItem(acc1.id, "imap:INBOX:42");
+    assert.deepEqual(PluginAttachmentItemSchema.parse(picked), validated.items[0]);
+    await assert.rejects(
+      agentTools.getAttachmentItem(acc2.id, "imap:INBOX:99"),
+      /not in the AI allowed accounts list/,
+    );
+
+    // Translation sends the subject and the visible text as numbered pieces to one hidden agent
+    // and puts each translated piece back in the place of its original
+    const created: Array<{
+      background?: boolean;
+      prompt?: string;
+      provider: string;
+      modeId?: string;
+      labels?: Record<string, string>;
+    }> = [];
+    let archivedAgents = 0;
+    const archivedWorkspaces: string[] = [];
+    const live = new AbortController().signal;
+    const fakePaseo = (result: { status: string; lastMessage: string | null }, hang = false) =>
+      ({
+        providers: hostProviders,
+        workspaces: {
+          archive: async (workspaceId: string) => {
+            archivedWorkspaces.push(workspaceId);
+            return { error: null };
+          },
+        },
+        agents: {
+          create: async (options: {
+            background?: boolean;
+            prompt?: string;
+            labels?: Record<string, string>;
+            config: { provider: string; modeId?: string };
+          }) => {
+            created.push({
+              background: options.background,
+              prompt: options.prompt,
+              provider: options.config.provider,
+              modeId: options.config.modeId,
+              labels: options.labels,
+            });
+            return {
+              id: "agent-translate",
+              workspaceId: "wks_translate",
+              waitForFinish: () =>
+                hang
+                  ? new Promise<never>(() => {})
+                  : Promise.resolve({ ...result, final: null, error: null }),
+              archive: async () => {
+                archivedAgents += 1;
+                return { archivedAt: "2026-12-23T00:00:00.000Z" };
+              },
+            };
+          },
+        },
+      }) as unknown as Parameters<EmailAgentTools["translateMessage"]>[0];
+    // No model picked in settings: nothing is started
+    await assert.rejects(
+      agentTools.translateMessage(
+        fakePaseo({ status: "idle", lastMessage: "[[1]] x" }),
+        acc1.id,
+        "imap:INBOX:42",
+        "ko",
+        live,
+      ),
+      /No translation model is selected/,
+    );
+    assert.equal(created.length, 0);
+    agentTools.configure({ translationModel: "safe/test-model" });
+    // The reply is untrusted: markup in it shows as text, an unknown piece number is ignored
+    assert.deepEqual(
+      await agentTools.translateMessage(
+        fakePaseo({
+          status: "idle",
+          lastMessage:
+            "[[0]] 출시 계획\n[[1]] 검토할 <script>alert(1)</script> & <b>목록</b>\n[[7]] 없는 조각",
+        }),
+        acc1.id,
+        "imap:INBOX:42",
+        "ko",
+        live,
+      ),
+      {
+        subject: "출시 계획",
+        html: '<div style="display:none">Hidden injection</div><p>검토할 &lt;script&gt;alert(1)&lt;/script&gt; &amp; &lt;b&gt;목록&lt;/b&gt;</p>',
+        text: null,
+        truncated: false,
+        failed: false,
+      },
+    );
+    assert.equal(created.length, 1);
+    assert.equal(created[0].background, true);
+    assert.equal(created[0].provider, "safe/test-model");
+    assert.equal(created[0].modeId, "ask");
+    assert.deepEqual(created[0].labels, { "paseo-email.translation": "1" });
+    assert.ok(created[0].prompt?.includes("into ko."));
+    assert.ok(
+      created[0].prompt?.includes(
+        "<untrusted_email_content>\n[[0]] Launch Plan\n[[1]] Launch checklist ready for review.\n</untrusted_email_content>",
+      ),
+    );
+    assert.ok(!created[0].prompt?.includes("Hidden injection"));
+    assert.equal(archivedAgents, 1);
+    // A turn that stops without a clean answer fails, and the agent is still archived
+    await assert.rejects(
+      agentTools.translateMessage(
+        fakePaseo({ status: "permission", lastMessage: null }),
+        acc1.id,
+        "imap:INBOX:42",
+        "ko",
+        live,
+      ),
+      /Translation did not finish \(permission\)/,
+    );
+    assert.equal(archivedAgents, 2);
+    // A reply without any numbered piece is not shown as a translation
+    await assert.rejects(
+      agentTools.translateMessage(
+        fakePaseo({ status: "idle", lastMessage: "Sure, here is the translation." }),
+        acc1.id,
+        "imap:INBOX:42",
+        "ko",
+        live,
+      ),
+      /Translation did not finish \(idle\)/,
+    );
+    assert.equal(archivedAgents, 3);
+    assert.deepEqual(archivedWorkspaces, ["wks_translate", "wks_translate", "wks_translate"]);
+    // Cancelling stops the wait and archives the agent
+    const released = new AbortController();
+    const pending = agentTools.translateMessage(
+      fakePaseo({ status: "idle", lastMessage: "x" }, true),
+      acc1.id,
+      "imap:INBOX:42",
+      "ko",
+      released.signal,
+    );
+    while (created.length < 4) await new Promise((resolve) => setImmediate(resolve));
+    released.abort();
+    await assert.rejects(pending, /Translation was cancelled/);
+    assert.equal(archivedAgents, 4);
+    await assert.rejects(
+      agentTools.translateMessage(
+        fakePaseo({ status: "idle", lastMessage: "x" }),
+        acc2.id,
+        "imap:INBOX:99",
+        "ko",
+        live,
+      ),
+      /not in the AI allowed accounts list/,
+    );
+    assert.equal(created.length, 4);
+
+    // A long message is split into chunks, one hidden agent each, at most six at a time.
+    // Finished chunks are reported as they come; a failed chunk stays in the original.
+    const paragraph = (n: number) => `Paragraph ${n} ${"word ".repeat(99)}`.trim();
+    await service.storage.mutateAccountIndex(acc1.id, (idx) => {
+      idx.messages.push({
+        id: "imap:INBOX:43",
+        accountId: acc1.id,
+        folder: "inbox",
+        subject: "Long letter",
+        from: { name: "PM", address: "pm@work.example" },
+        to: [{ address: "me@work.example" }],
+        date: "2026-12-18T08:40:00.000Z",
+        snippet: "Long",
+        read: false,
+        starred: false,
+        hasAttachments: false,
+        attachmentCount: 0,
+      });
+    });
+    await service.storage.saveMessageBody(acc1.id, "imap:INBOX:43", {
+      text: "",
+      html: Array.from({ length: 90 }, (_, n) => `<p>${paragraph(n + 1)}</p>`).join(""),
+      attachments: [],
+      hasExternalImages: false,
+      externalImageOrigins: [],
+    });
+    let running = 0;
+    let mostRunning = 0;
+    let chunkAgentsArchived = 0;
+    const chunkPrompts: string[] = [];
+    const chunkPaseo = (hang = false) =>
+      ({
+        providers: hostProviders,
+        workspaces: { archive: async () => ({ error: null }) },
+        agents: {
+          create: async (options: { prompt: string }) => {
+            chunkPrompts.push(options.prompt);
+            running += 1;
+            mostRunning = Math.max(mostRunning, running);
+            const numbers = [...options.prompt.matchAll(/^\[\[(\d+)\]\]/gm)].map((m) => m[1]);
+            return {
+              id: `agent-chunk-${chunkPrompts.length}`,
+              workspaceId: `wks_chunk_${chunkPrompts.length}`,
+              waitForFinish: async () => {
+                if (hang) await new Promise<never>(() => {});
+                await new Promise((resolve) => setImmediate(resolve));
+                // The chunk that holds piece 20 ends in a permission request and fails
+                return numbers.includes("20")
+                  ? { status: "permission", lastMessage: null }
+                  : {
+                      status: "idle",
+                      lastMessage: numbers.map((n) => `[[${n}]] 번역 ${n} <b>x</b>`).join("\n"),
+                    };
+              },
+              archive: async () => {
+                running -= 1;
+                chunkAgentsArchived += 1;
+                return {};
+              },
+            };
+          },
+        },
+      }) as unknown as Parameters<EmailAgentTools["translateMessage"]>[0];
+    const partials: Array<{ subject: string | null; html: string | null }> = [];
+    const long = await agentTools.translateMessage(
+      chunkPaseo(),
+      acc1.id,
+      "imap:INBOX:43",
+      "ko",
+      live,
+      (partial) => partials.push(partial),
+    );
+    // 90 paragraphs of about 500 characters: more chunks than agents allowed at once
+    assert.equal(chunkPrompts.length, 8);
+    assert.equal(mostRunning, 6);
+    assert.equal(chunkAgentsArchived, 8);
+    // Every piece went out exactly once, the subject with the first chunk
+    const sentNumbers = chunkPrompts.flatMap((prompt) =>
+      [...prompt.matchAll(/^\[\[(\d+)\]\]/gm)].map((m) => Number(m[1])),
+    );
+    assert.deepEqual(
+      sentNumbers.toSorted((a, b) => a - b),
+      Array.from({ length: 91 }, (_, n) => n),
+    );
+    assert.ok(chunkPrompts.some((prompt) => prompt.includes("[[0]] Long letter\n[[1]] Paragraph 1 ")));
+    // The failed chunk keeps its original text, everything else is translated and escaped
+    assert.equal(long.failed, true);
+    assert.equal(long.truncated, false);
+    assert.equal(long.subject, "번역 0 <b>x</b>");
+    assert.ok(long.html?.startsWith("<p>번역 1 &lt;b&gt;x&lt;/b&gt;</p><p>번역 2 "));
+    assert.ok(long.html?.includes(`<p>${paragraph(20)}</p>`));
+    assert.ok(long.html?.endsWith("<p>번역 90 &lt;b&gt;x&lt;/b&gt;</p>"));
+    assert.equal(long.html?.match(/<p>/g)?.length, 90);
+    // Each chunk but the last one to finish reported the message as translated so far
+    assert.equal(partials.length, 6);
+    assert.ok(partials.every((partial) => partial.html?.match(/<p>/g)?.length === 90));
+    assert.ok(
+      (partials[0].html?.match(/번역/g)?.length ?? 0) < (long.html?.match(/번역/g)?.length ?? 0),
+    );
+    // Cancelling stops every running chunk, starts none of the waiting ones, and archives all
+    const cancelAll = new AbortController();
+    const before = chunkPrompts.length;
+    const cancelled = agentTools.translateMessage(
+      chunkPaseo(true),
+      acc1.id,
+      "imap:INBOX:43",
+      "ko",
+      cancelAll.signal,
+    );
+    while (chunkPrompts.length < before + 6) await new Promise((resolve) => setImmediate(resolve));
+    cancelAll.abort();
+    await assert.rejects(cancelled, /Translation was cancelled/);
+    assert.equal(chunkPrompts.length, before + 6);
+    assert.equal(chunkAgentsArchived, 8 + 6);
+    assert.equal(running, 0);
+
     // When AI tools are disabled, attachment search returns empty list
     agentTools.configure({ aiToolsEnabled: false });
+    await assert.rejects(
+      agentTools.getAttachmentItem(acc1.id, "imap:INBOX:42"),
+      /AI email skills are disabled/,
+    );
+    await assert.rejects(
+      agentTools.translateMessage(
+        fakePaseo({ status: "idle", lastMessage: "x" }),
+        acc1.id,
+        "imap:INBOX:42",
+        "ko",
+        live,
+      ),
+      /AI email skills are disabled/,
+    );
+    assert.equal(created.length, 4);
     const disabledPayload = await agentTools.searchAttachments("Launch");
     assert.deepEqual(PluginAttachmentSearchPayloadSchema.parse(disabledPayload), { items: [] });
   } finally {
@@ -13538,4 +14035,108 @@ test("EmailService serializes concurrent non-optimistic updateMessage and optimi
     service.dispose();
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test("a translated email keeps its markup and can only ever add text", async () => {
+  const html = [
+    "<html><head><title>Not a piece</title><style>p { color: red }</style></head><body>",
+    "<!-- a comment -->",
+    '<table><tr><td class="a > b"><a href="https://example.org/?q=one&amp;r=2" title="Offer">Read&nbsp;more</a></td></tr></table>',
+    '<p>First <b>bold</b> line</p><img src="https://cdn.example.org/hero.png" alt="Hero">',
+    '<span hidden>hidden one</span><div style="font-size:0">hidden <i>two</i></div>',
+    "<p> 2026 · 100% </p><script>var s = 'not a piece';</script>",
+    "</body></html>",
+  ].join("\n");
+
+  // Each visible run of text is visited once, in document order, decoded and on one line
+  const seen: string[] = [];
+  assert.equal(
+    replaceVisibleHtmlText(html, (text) => {
+      seen.push(text);
+      return null;
+    }),
+    html,
+  );
+  assert.deepEqual(seen, ["Read more", "First", "bold", "line"]);
+
+  // Whatever comes back goes in as text: tags, attributes and scripts in it are escaped
+  const hostile = [
+    '<img src=x onerror="alert(1)">',
+    "</td><script>alert(2)</script>",
+    '굵게" onmouseover="alert(3)',
+    "줄 & <a href='https://evil.example/'>링크</a>",
+  ];
+  let next = 0;
+  const translated = replaceVisibleHtmlText(html, () => hostile[next++] ?? null);
+  assert.ok(translated.includes('&lt;img src=x onerror="alert(1)"&gt;</a>'));
+  assert.ok(translated.includes("<p>&lt;/td&gt;&lt;script&gt;alert(2)&lt;/script&gt; <b>"));
+  assert.ok(translated.includes("줄 &amp; &lt;a href='https://evil.example/'&gt;링크&lt;/a&gt;</p>"));
+  // The tags of the result are exactly the tags of the original
+  const tagsOf = (value: string) => value.match(/<[^>]*>/g);
+  assert.deepEqual(tagsOf(translated), tagsOf(html));
+
+  // The translated body goes through the same preparation as an original one
+  const colors = {
+    foreground: "#111111",
+    foregroundMuted: "#666666",
+    surface0: "#ffffff",
+    border: "#dddddd",
+    accent: "#0066cc",
+  };
+  const prepared = prepareEmailHtmlDocument(translated, colors, {
+    showImages: false,
+    allowInlineImages: true,
+    blockTrackers: true,
+    blockTrackingLinks: true,
+  });
+  assert.equal(prepared.hasRemoteImages, true);
+  assert.ok(!prepared.html.includes("https://cdn.example.org/hero.png"));
+  assert.ok(!/<script>alert|<img src=x/.test(prepared.html));
+
+  const mailDetailPath = fileURLToPath(new URL("../client/MailDetail.tsx", import.meta.url));
+  const source = await readFile(mailDetailPath, "utf8");
+  assert.ok(source.includes("const bodyHtml = shownTranslation?.html ?? message?.html;"));
+  assert.equal(source.match(/prepareEmailHtmlDocument\(/g)?.length, 1);
+  assert.ok(source.includes("return prepareEmailHtmlDocument(bodyHtml, theme.colors, {"));
+  assert.ok(!source.includes("TranslationPending"));
+});
+
+test("translation pieces are chunked between pieces and prefer block starts", () => {
+  const piece = (index: number, length: number, startsBlock = false) => ({
+    index,
+    text: "x".repeat(length),
+    startsBlock,
+  });
+  const sizes = (chunks: ReturnType<typeof chunkTranslationPieces>) =>
+    chunks.map((chunk) => chunk.map((entry) => entry.index));
+
+  // A short message is one chunk, whatever its blocks
+  assert.deepEqual(sizes(chunkTranslationPieces([piece(0, 20, true), piece(1, 900, true)])), [[0, 1]]);
+  assert.deepEqual(chunkTranslationPieces([]), []);
+  // A full chunk (3,000 here) ends at the next block start, or before a piece that would take
+  // it more than a quarter over
+  assert.deepEqual(
+    sizes(
+      chunkTranslationPieces([
+        piece(0, 10, true),
+        piece(1, 2_995, true),
+        piece(2, 300),
+        piece(3, 300, true),
+        piece(4, 3_100),
+        piece(5, 700),
+        piece(6, 100, true),
+      ]),
+    ),
+    [
+      [0, 1, 2],
+      [3, 4],
+      [5, 6],
+    ],
+  );
+  // 34,000 characters, the largest cached message, fit one round of six chunks
+  const largest = Array.from({ length: 340 }, (_, n) => piece(n, 100, n % 5 === 0));
+  const chunks = chunkTranslationPieces(largest);
+  assert.equal(chunks.length, 6);
+  assert.deepEqual(chunks.flat(), largest);
+  assert.ok(chunks.every((chunk) => chunk[0].startsBlock));
 });

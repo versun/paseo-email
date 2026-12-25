@@ -131,8 +131,18 @@ export function resolveOutgoingFrom(
 }
 
 export type EmailEvent = {
-  type: "updated" | "syncStart" | "syncEnd" | "newMail" | "remoteOpFailed";
+  type: "updated" | "syncStart" | "syncEnd" | "newMail" | "remoteOpFailed" | "translation";
   accountId?: string;
+  messageId?: string;
+  targetLanguage?: string;
+  translation?: {
+    subject: string | null;
+    html: string | null;
+    text: string | null;
+    truncated: boolean;
+    failed: boolean;
+    pending: boolean;
+  };
   unreadCount?: number;
   op?: RemoteOpKind;
   subject?: string;
@@ -140,6 +150,7 @@ export type EmailEvent = {
   targetFolder?: StoredFolder;
   targetMailbox?: string;
   error?: string;
+  cancelled?: boolean;
 };
 
 type EventListener = (event: EmailEvent) => void;
@@ -1680,7 +1691,7 @@ export class EmailService {
     };
   }
 
-  private emit(event: EmailEvent) {
+  emit(event: EmailEvent) {
     for (const listener of this.listeners) {
       try {
         listener(event);
