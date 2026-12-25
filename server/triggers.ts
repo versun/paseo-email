@@ -21,6 +21,17 @@ import {
 } from "../shared/contracts";
 import { formatAddressFull, formatAddressShort, formatFileSize } from "../shared/format";
 import {
+  extractPreferredProviders,
+  formatProviderSpec,
+  normalizeAgentModelFields,
+  parseRuleModelSelection,
+  resolvePaseoPrimaryTarget,
+  resolveProviderDefaultModel,
+  supportsThinkingOption,
+  type ProviderCatalogEntry,
+  type ProviderModelOption,
+} from "../shared/provider-models";
+import {
   matchesTriggerRule,
   renderTriggerUserPrompt,
   resolveAllowedEmailToolNames,
@@ -55,9 +66,13 @@ const LOCAL_UI_TOUCH_TTL_MS = 60 * 60 * 1000;
 const MAX_LOCAL_UI_TOUCH_ENTRIES = 2_000;
 
 function computeReuseSessionSignature(
-  rule: Pick<TriggerRule, "executionMode" | "workspaceId" | "agentModeId" | "allowCascade" | "filter">,
+  rule: Pick<
+    TriggerRule,
+    "executionMode" | "workspaceId" | "agentModeId" | "thinkingOptionId" | "allowCascade" | "filter"
+  >,
   effectiveActions: readonly TriggerAction[],
   providerModel: string,
+  effectiveThinkingOptionId = rule.thinkingOptionId ?? "",
 ): string {
   const sortedTools = [...resolveAllowedEmailToolNames(effectiveActions)].sort();
   const sortedAccounts = [...new Set(rule.filter.accountIds)].sort();
@@ -66,6 +81,7 @@ function computeReuseSessionSignature(
     ws: rule.workspaceId ?? "",
     agentMode: rule.agentModeId ?? "",
     model: providerModel,
+    thinking: effectiveThinkingOptionId,
     accounts: sortedAccounts,
     cascade: rule.allowCascade,
     tools: sortedTools,
@@ -1136,6 +1152,16 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
         existing !== undefined &&
         existing.filter.accountIds.length === nextAccountIds.length &&
         existing.filter.accountIds.every((id) => nextAccountIds.includes(id));
+      const existingModel = parseRuleModelSelection(existing);
+      const nextModel =
+        input.sessionMode === "existing_agent"
+          ? { provider: "", model: "", thinkingOptionId: "" }
+          : parseRuleModelSelection(input);
+      const nextProviderModel =
+        nextModel.provider && nextModel.model
+          ? formatProviderSpec(nextModel.provider, nextModel.model)
+          : "";
+
       const canPreserveReuse = Boolean(
         existing &&
           input.sessionMode === "reuse_own" &&
@@ -1143,7 +1169,9 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
           existing.executionMode === effectiveExecutionMode &&
           (existing.workspaceId ?? "") === (input.workspaceId ?? "") &&
           (existing.agentModeId ?? "") === (input.agentModeId?.trim() ?? "") &&
-          (existing.providerModel ?? "") === (input.providerModel?.trim() ?? "") &&
+          existingModel.provider === nextModel.provider &&
+          existingModel.model === nextModel.model &&
+          existingModel.thinkingOptionId === nextModel.thinkingOptionId &&
           existing.allowCascade === input.allowCascade &&
           sameActions &&
           sameAccounts,
@@ -1186,9 +1214,10 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
         ...(input.sessionMode === "existing_agent" && input.targetAgentId?.trim()
           ? { targetAgentId: input.targetAgentId.trim() }
           : {}),
-        ...(input.providerModel?.trim()
-          ? { providerModel: input.providerModel.trim() }
-          : {}),
+        ...(nextProviderModel ? { providerModel: nextProviderModel } : {}),
+        ...(nextModel.provider ? { agentProvider: nextModel.provider } : {}),
+        ...(nextModel.model ? { agentModel: nextModel.model } : {}),
+        ...(nextModel.thinkingOptionId ? { thinkingOptionId: nextModel.thinkingOptionId } : {}),
         ...(effectiveExecutionMode === "full_agent" && input.workspaceId?.trim()
           ? { workspaceId: input.workspaceId.trim() }
           : {}),
@@ -1899,12 +1928,12 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
         );
         const allowedToolNames = resolveAllowedEmailToolNames(effectiveActions);
 
-        let providerModel =
-          rule.providerModel?.trim() || config.defaultProviderModel.trim();
+        let providerModel = "";
+        let thinkingOptionId = "";
         if (rule.sessionMode !== "existing_agent") {
-          if (!providerModel || !isValidProviderModel(providerModel)) {
-            providerModel = (await this.resolveHostDefaultProviderModel(paseo)) ?? "";
-          }
+          const resolved = await this.resolveTriggerAgentModel(paseo, rule, config);
+          providerModel = resolved.providerModel;
+          thinkingOptionId = resolved.thinkingOptionId;
           if (!providerModel || !isValidProviderModel(providerModel)) {
             throw new Error(
               'No valid "provider/model" is available. Configure a provider in Paseo or set a model override in the rule Advanced options.',
@@ -2002,6 +2031,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
             latestRule,
             effectiveActions,
             providerModel,
+            thinkingOptionId,
           );
           const existingReuseId = latestRule.reuseAgentId ?? null;
 
@@ -2095,6 +2125,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
               paseo,
               rule,
               providerModel,
+              thinkingOptionId,
               toolPolicy,
               prompt,
               title: agentTitle,
@@ -2122,6 +2153,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
             paseo,
             rule,
             providerModel,
+            thinkingOptionId,
             toolPolicy,
             prompt,
             title: agentTitle,
@@ -2167,34 +2199,196 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
     }
   }
 
-  private async resolveHostDefaultProviderModel(paseo: PaseoApi): Promise<string | null> {
-    const snapshotFn = paseo.providers?.snapshot;
-    if (typeof snapshotFn !== "function") return null;
-    try {
-      const snap = await snapshotFn();
-      const entries = Array.isArray(snap?.entries) ? snap.entries : [];
-      for (const entry of entries) {
-        if (!entry || entry.enabled === false) continue;
-        const models = Array.isArray(entry.models) ? entry.models : [];
-        if (models.length === 0) continue;
-        const preferred =
-          models.find((m) => m.isDefault && m.isSelectable !== false) ??
-          models.find((m) => m.isSelectable !== false) ??
-          models[0];
-        if (preferred?.id && entry.provider) {
-          return `${entry.provider}/${preferred.id}`;
-        }
-      }
-      return null;
-    } catch {
-      return null;
+  private async refreshProviderEntries(
+    paseo: PaseoApi,
+    fallbackEntries: readonly ProviderCatalogEntry[],
+  ): Promise<readonly ProviderCatalogEntry[]> {
+    if (typeof paseo.providers?.waitForReady !== "function") return fallbackEntries;
+    const ready = await paseo.providers.waitForReady({ timeoutMs: 15_000 }).catch(() => null);
+    if (ready?.entries) return ready.entries as readonly ProviderCatalogEntry[];
+    const refreshed = await paseo.providers.snapshot?.().catch(() => null);
+    return (refreshed?.entries as readonly ProviderCatalogEntry[] | undefined) ?? fallbackEntries;
+  }
+
+  private async probePrimaryViaListModels(
+    paseo: PaseoApi,
+    entries: readonly ProviderCatalogEntry[],
+    preferredProviders: readonly string[],
+  ): Promise<{
+    primary: ReturnType<typeof resolvePaseoPrimaryTarget>;
+    entries: readonly ProviderCatalogEntry[];
+  }> {
+    if (typeof paseo.providers?.listModels !== "function") {
+      return { primary: null, entries };
     }
+    const byProvider = new Map<string, ProviderCatalogEntry>(
+      entries.map((e) => [e.provider, e]),
+    );
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    const push = (id: string) => {
+      const trimmed = id.trim();
+      if (!trimmed || seen.has(trimmed) || byProvider.get(trimmed)?.enabled === false) return;
+      seen.add(trimmed);
+      candidates.push(trimmed);
+    };
+    preferredProviders.forEach(push);
+    entries.filter((e) => e.enabled !== false).forEach((e) => push(e.provider));
+
+    for (const id of candidates) {
+      const models =
+        ((await paseo.providers.listModels(id).catch(() => null))?.models as
+          | readonly ProviderModelOption[]
+          | undefined) ?? [];
+      if (models.length === 0) continue;
+      byProvider.set(id, {
+        ...(byProvider.get(id) ?? { provider: id, enabled: true, status: "ready" }),
+        models,
+      });
+      const nextEntries = [...byProvider.values()];
+      const primary = resolvePaseoPrimaryTarget(nextEntries, preferredProviders);
+      if (primary) return { primary, entries: nextEntries };
+    }
+    return { primary: null, entries };
+  }
+
+  private async resolveTriggerAgentModel(
+    paseo: PaseoApi,
+    rule: TriggerRule,
+    config: TriggerGlobalConfig,
+  ): Promise<{ providerModel: string; thinkingOptionId: string }> {
+    const hasExplicitStructured = Boolean(rule.agentProvider?.trim() || rule.agentModel?.trim());
+    const legacyValidRuleModel =
+      !hasExplicitStructured &&
+      rule.providerModel?.trim() &&
+      isValidProviderModel(rule.providerModel)
+        ? rule.providerModel.trim()
+        : "";
+    const ruleSelection = hasExplicitStructured
+      ? normalizeAgentModelFields(rule.agentProvider, rule.agentModel)
+      : normalizeAgentModelFields(legacyValidRuleModel);
+    const globalFallback =
+      !ruleSelection.provider &&
+      !ruleSelection.model &&
+      config.defaultProviderModel.trim() &&
+      isValidProviderModel(config.defaultProviderModel)
+        ? normalizeAgentModelFields(config.defaultProviderModel)
+        : {};
+
+    const requestedProvider = ruleSelection.provider ?? globalFallback.provider ?? "";
+    const requestedModel = ruleSelection.model ?? globalFallback.model ?? "";
+    const requestedThinking = rule.thinkingOptionId?.trim() ?? "";
+
+    // Fast path: explicit provider + model and no thinking option to validate
+    if (requestedProvider && requestedModel && !requestedThinking) {
+      return {
+        providerModel: formatProviderSpec(requestedProvider, requestedModel),
+        thinkingOptionId: "",
+      };
+    }
+
+    const needPrimary = !requestedProvider;
+    const [snapshot, daemonConfig] = await Promise.all([
+      typeof paseo.providers?.snapshot === "function"
+        ? paseo.providers.snapshot().catch(() => null)
+        : Promise.resolve(null),
+      needPrimary && typeof paseo.config?.get === "function"
+        ? paseo.config.get().catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    let entries: readonly ProviderCatalogEntry[] =
+      (snapshot?.entries as readonly ProviderCatalogEntry[] | undefined) ?? [];
+    const preferredProviders = extractPreferredProviders(daemonConfig);
+
+    if (
+      (entries.length === 0 || entries.some((e) => e.status === "loading")) &&
+      typeof paseo.providers?.waitForReady === "function"
+    ) {
+      const reqEntry = requestedProvider
+        ? entries.find((e) => e.provider === requestedProvider)
+        : undefined;
+      const needsWait =
+        Boolean(requestedProvider && (!reqEntry || reqEntry.status === "loading")) ||
+        preferredProviders.some((p) =>
+          entries.some((e) => e.provider === p && e.status === "loading"),
+        ) ||
+        (needPrimary && resolvePaseoPrimaryTarget(entries, preferredProviders) === null);
+      if (needsWait) {
+        entries = await this.refreshProviderEntries(paseo, entries);
+      }
+    }
+
+    let primary: ReturnType<typeof resolvePaseoPrimaryTarget> = null;
+    if (needPrimary) {
+      primary = resolvePaseoPrimaryTarget(entries, preferredProviders);
+      if (!primary) {
+        const probed = await this.probePrimaryViaListModels(paseo, entries, preferredProviders);
+        primary = probed.primary;
+        entries = probed.entries;
+      }
+    }
+
+    let effectiveProvider = requestedProvider;
+    let resolvedModelId = requestedModel;
+    let modelMeta: ProviderModelOption | null = null;
+
+    if (!effectiveProvider) {
+      if (!primary) {
+        return { providerModel: "", thinkingOptionId: "" };
+      }
+      effectiveProvider = primary.provider;
+      if (!resolvedModelId) {
+        resolvedModelId = primary.modelId;
+        modelMeta = primary.model;
+      }
+    }
+
+    const entry = entries.find((e) => e.provider === effectiveProvider);
+    if (!resolvedModelId) {
+      let defaultModel = resolveProviderDefaultModel(entry?.models);
+      if (!defaultModel && typeof paseo.providers?.listModels === "function") {
+        const listed = await paseo.providers.listModels(effectiveProvider).catch(() => null);
+        defaultModel = resolveProviderDefaultModel(
+          listed?.models as readonly ProviderModelOption[] | undefined,
+        );
+      }
+      if (!defaultModel) {
+        throw new Error(
+          `Provider "${effectiveProvider}" has no available models. Configure a model in Paseo or pick another provider/model in the rule Advanced options.`,
+        );
+      }
+      resolvedModelId = defaultModel.id;
+      modelMeta = defaultModel;
+    }
+
+    if (!modelMeta) {
+      modelMeta = entry?.models?.find((m) => m.id === resolvedModelId) ?? null;
+    }
+    if (!modelMeta && requestedThinking && typeof paseo.providers?.listModels === "function") {
+      const listed = await paseo.providers.listModels(effectiveProvider).catch(() => null);
+      modelMeta =
+        (listed?.models as readonly ProviderModelOption[] | undefined)?.find(
+          (m) => m.id === resolvedModelId,
+        ) ?? null;
+    }
+
+    const effectiveThinking =
+      requestedThinking && (!modelMeta || supportsThinkingOption(modelMeta, requestedThinking))
+        ? requestedThinking
+        : "";
+
+    return {
+      providerModel: formatProviderSpec(effectiveProvider, resolvedModelId),
+      thinkingOptionId: effectiveThinking,
+    };
   }
 
   private async createTriggerAgent(params: {
     paseo: PaseoApi;
     rule: TriggerRule;
     providerModel: string;
+    thinkingOptionId?: string;
     toolPolicy?: {
       preapproved: Array<{ kind: "tool"; name: string }>;
       unmatched: "deny";
@@ -2205,8 +2399,17 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
     autoArchive: boolean;
     triggerMeta: EmailTriggerAgentMetadata;
   }): Promise<PaseoAgentHandle> {
-    const { paseo, rule, providerModel, toolPolicy, prompt, title, autoArchive, triggerMeta } =
-      params;
+    const {
+      paseo,
+      rule,
+      providerModel,
+      thinkingOptionId,
+      toolPolicy,
+      prompt,
+      title,
+      autoArchive,
+      triggerMeta,
+    } = params;
 
     const metadata = {
       [EMAIL_TRIGGER_METADATA_KEY]: {
@@ -2229,6 +2432,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
         config: {
           provider: providerModel,
           ...(rule.agentModeId?.trim() ? { modeId: rule.agentModeId.trim() } : {}),
+          ...(thinkingOptionId?.trim() ? { thinkingOptionId: thinkingOptionId.trim() } : {}),
         },
         prompt,
         title,
@@ -2244,6 +2448,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
       cwd: triggerCwd,
       config: {
         provider: providerModel,
+        ...(thinkingOptionId?.trim() ? { thinkingOptionId: thinkingOptionId.trim() } : {}),
         ...(toolPolicy ? { toolPolicy } : {}),
       },
       prompt,

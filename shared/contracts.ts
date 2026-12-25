@@ -645,6 +645,14 @@ export const OptionalProviderModelSchema = z
     message: 'Provider/model must be in "provider/model" format (e.g. claude/claude-haiku-4-5).',
   });
 
+const OptionalModelTokenSchema = z
+  .string()
+  .trim()
+  .max(256)
+  .refine((v) => !v || !/\s/.test(v), {
+    message: "Provider/model identifier must not contain whitespace.",
+  });
+
 export const TriggerRuleSchema = z.object({
   id: z.string().trim().min(1).max(128),
   name: z.string().trim().min(1).max(120),
@@ -663,6 +671,9 @@ export const TriggerRuleSchema = z.object({
   reuseSessionSignature: z.string().trim().min(1).nullable().optional(),
   targetAgentId: z.string().trim().max(256).optional(),
   providerModel: z.string().trim().max(256).optional(),
+  agentProvider: z.string().trim().max(128).optional(),
+  agentModel: z.string().trim().max(256).optional(),
+  thinkingOptionId: z.string().trim().max(128).optional(),
   workspaceId: z.string().trim().max(256).optional(),
   agentModeId: z.string().trim().max(128).optional(),
   stopOnMatch: z.boolean().default(false),
@@ -690,6 +701,9 @@ export const TriggerRuleInputSchema = z.object({
   autoArchive: z.boolean().default(true),
   targetAgentId: z.string().trim().max(256).optional(),
   providerModel: OptionalProviderModelSchema.optional(),
+  agentProvider: OptionalModelTokenSchema.max(128).optional(),
+  agentModel: OptionalModelTokenSchema.optional(),
+  thinkingOptionId: OptionalModelTokenSchema.max(128).optional(),
   workspaceId: z.string().trim().max(256).optional(),
   agentModeId: z.string().trim().max(128).optional(),
   stopOnMatch: z.boolean().default(false),

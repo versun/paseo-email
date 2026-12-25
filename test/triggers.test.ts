@@ -43,6 +43,17 @@ import {
   type TriggerRunRecord,
 } from "../shared/contracts";
 import {
+  computeAnchoredDropdownLayout,
+  describeProviderModelSummary,
+  extractPreferredProviders,
+  formatProviderSpec,
+  normalizeAgentModelFields,
+  parseRuleModelSelection,
+  resolvePaseoPrimaryTarget,
+  resolveProviderDefaultModel,
+  supportsThinkingOption,
+} from "../shared/provider-models";
+import {
   applyAiAccessLevel,
   defaultActionsForAiMode,
   normalizeSyncPreset,
@@ -3828,12 +3839,17 @@ test("Issue #8 & #9: provider/model validation, reuse_own permission upgrade, an
     "AutomationsModal must use a single Modal without nested Modals",
   );
   assert.ok(!automationsSrc.includes("height: 460"), "AgentChat wrapper must not hardcode height 460");
-  assert.ok(automationsSrc.includes("scrollable={!isChatView}"));
+  assert.ok(automationsSrc.includes("scrollable={false}"));
+  assert.ok(automationsSrc.includes("<OverlayHost ref={overlayHostRef}>"));
   assert.ok(automationsSrc.includes('composer={isArchived ? false : { controls: "none" }}'));
   assert.ok(automationsSrc.includes("triggersQuery.isError && !data"));
   assert.ok(automationsSrc.includes('t("triggers.existingAgentPolicyNotice")'));
   assert.ok(automationsSrc.includes('t("triggers.filterExcludedAccountsWarning"'));
-  assert.ok(automationsSrc.includes('t("triggers.validationProviderModelInvalid")'));
+  assert.ok(automationsSrc.includes("<AgentModelPicker"));
+  assert.ok(automationsSrc.includes('label={t("triggers.modelOverrideLabel")}'));
+  assert.ok(automationsSrc.includes("agentProvider: rule.agentProvider"));
+  assert.ok(automationsSrc.includes("agentModel: rule.agentModel"));
+  assert.ok(automationsSrc.includes("thinkingOptionId: rule.thinkingOptionId"));
 });
 
 test("Review regressions: existing_agent timeout reload hygiene, awaiting_permission gap persistence, cross-mode lock, reuse_own accountIds invalidation, and legacy config preservation", async () => {
@@ -4149,5 +4165,303 @@ test("Review regressions: existing_agent timeout reload hygiene, awaiting_permis
     service.dispose();
     await rm(dir, { recursive: true, force: true });
     await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test("shared/provider-models resolves primary targets, structured selections, and thinking compatibility", () => {
+  assert.deepEqual(normalizeAgentModelFields("claude/claude-haiku-4-5"), {
+    provider: "claude",
+    model: "claude-haiku-4-5",
+  });
+  assert.deepEqual(normalizeAgentModelFields("openrouter/anthropic/claude-3.5-sonnet"), {
+    provider: "openrouter",
+    model: "anthropic/claude-3.5-sonnet",
+  });
+  assert.deepEqual(normalizeAgentModelFields("claude", "claude/claude-sonnet-4-5"), {
+    provider: "claude",
+    model: "claude-sonnet-4-5",
+  });
+  assert.equal(formatProviderSpec("claude", "claude-haiku-4-5"), "claude/claude-haiku-4-5");
+  assert.equal(formatProviderSpec("claude", "claude/claude-haiku-4-5"), "claude/claude-haiku-4-5");
+
+  // Legacy providerModel vs structured fields
+  assert.deepEqual(parseRuleModelSelection({ providerModel: "claude/claude-haiku-4-5" }), {
+    provider: "claude",
+    model: "claude-haiku-4-5",
+    thinkingOptionId: "",
+  });
+  assert.deepEqual(
+    parseRuleModelSelection({
+      agentProvider: "openai",
+      thinkingOptionId: "high",
+    }),
+    {
+      provider: "openai",
+      model: "",
+      thinkingOptionId: "high",
+    },
+  );
+
+  // Preferred providers + primary target resolution
+  const preferred = extractPreferredProviders({
+    config: {
+      metadataGeneration: {
+        providers: [{ provider: "codex" }, { provider: "claude" }],
+      },
+    },
+  });
+  assert.deepEqual(preferred, ["codex", "claude"]);
+
+  const entries = [
+    {
+      provider: "claude",
+      label: "Claude",
+      enabled: true,
+      status: "ready",
+      models: [
+        { id: "hidden", label: "Hidden", isDefault: true, isSelectable: false },
+        {
+          id: "claude-sonnet-4-5",
+          label: "Claude Sonnet 4.5",
+          isDefault: true,
+          isSelectable: true,
+          thinkingOptions: [{ id: "low", label: "Low" }, { id: "high", label: "High" }],
+        },
+      ],
+    },
+    {
+      provider: "codex",
+      label: "Codex",
+      enabled: true,
+      status: "ready",
+      models: [{ id: "gpt-5", label: "GPT-5", isDefault: true, isSelectable: true }],
+    },
+  ];
+
+  const primary = resolvePaseoPrimaryTarget(entries, preferred);
+  assert.equal(primary?.provider, "codex");
+  assert.equal(primary?.modelId, "gpt-5");
+  assert.equal(primary?.providerLabel, "Codex");
+
+  const defaultClaude = resolveProviderDefaultModel(entries[0].models);
+  assert.equal(defaultClaude?.id, "claude-sonnet-4-5");
+  assert.equal(supportsThinkingOption(defaultClaude, "high"), true);
+  assert.equal(supportsThinkingOption(defaultClaude, "max"), false);
+
+  assert.equal(
+    describeProviderModelSummary("claude/claude-sonnet-4-5", entries),
+    "Claude · Claude Sonnet 4.5",
+  );
+
+  // Anchored dropdown opens downward when space below is sufficient
+  const downLayout = computeAnchoredDropdownLayout({
+    host: { x: 100, y: 50, width: 500, height: 520 },
+    trigger: { x: 130, y: 180, width: 320, height: 34 },
+    optionCount: 4,
+  });
+  assert.equal(downLayout.direction, "down");
+  assert.equal(downLayout.left, 30);
+  assert.equal(downLayout.width, 320);
+  assert.equal(downLayout.top, 168);
+  assert.equal(downLayout.bottom, undefined);
+
+  // Anchored dropdown flips upward when near modal bottom
+  const upLayout = computeAnchoredDropdownLayout({
+    host: { x: 100, y: 50, width: 500, height: 520 },
+    trigger: { x: 130, y: 510, width: 320, height: 34 },
+    optionCount: 6,
+  });
+  assert.equal(upLayout.direction, "up");
+  assert.equal(upLayout.left, 30);
+  assert.equal(upLayout.width, 320);
+  assert.equal(upLayout.bottom, 64);
+  assert.equal(upLayout.top, undefined);
+});
+
+test("EmailTriggerEngine supports provider-only override, preferred primary, thinkingOptionId, and reuse_own invalidation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-model-picker-"));
+  const service = new EmailService({
+    dataDir: dir,
+    imapOps: { updateImapFlags: async () => {} },
+  });
+
+  const mock = createMockPaseo();
+  (mock.paseo as unknown as Record<string, unknown>).config = {
+    get: async () => ({
+      requestId: "req-cfg",
+      config: {
+        metadataGeneration: {
+          providers: [{ provider: "codex" }],
+        },
+      },
+    }),
+  };
+  (mock.paseo as unknown as Record<string, unknown>).providers = {
+    snapshot: async () => ({
+      entries: [
+        {
+          provider: "claude",
+          label: "Claude",
+          enabled: true,
+          status: "ready",
+          models: [
+            {
+              id: "claude-sonnet-4-5",
+              label: "Claude Sonnet 4.5",
+              isDefault: true,
+              isSelectable: true,
+              thinkingOptions: [{ id: "low", label: "Low" }, { id: "high", label: "High" }],
+            },
+          ],
+        },
+        {
+          provider: "codex",
+          label: "Codex",
+          enabled: true,
+          status: "ready",
+          models: [
+            {
+              id: "gpt-5",
+              label: "GPT-5",
+              isDefault: true,
+              isSelectable: true,
+              thinkingOptions: [{ id: "medium", label: "Medium" }],
+            },
+          ],
+        },
+        {
+          provider: "gemini",
+          label: "Gemini",
+          enabled: true,
+          status: "ready",
+          models: [],
+        },
+      ],
+    }),
+    listModels: async (provider: string) =>
+      provider === "gemini"
+        ? {
+            models: [
+              {
+                id: "gemini-2.5-pro",
+                label: "Gemini 2.5 Pro",
+                isDefault: true,
+                isSelectable: true,
+                thinkingOptions: [{ id: "high", label: "High" }],
+              },
+            ],
+          }
+        : { models: [] },
+  };
+
+  const engine = new EmailTriggerEngine({
+    service,
+    getAiConfig: () => ({
+      aiToolsEnabled: true,
+      aiPermissionMode: "draft_only",
+      aiAllowBackgroundAgents: false,
+      aiAllowedAccountIds: [],
+    }),
+    serverPaseo: mock.paseo,
+  });
+
+  try {
+    const { accountId, message } = await seedAccountAndMessage(service, {
+      message: { id: "msg-model-1", folder: "inbox", subject: "Model Picker Test" },
+    });
+
+    await engine.saveConfig({
+      defaultProviderModel: "",
+      maxConcurrency: 2,
+      maxPerSyncBatch: 20,
+      defaultTimeoutSeconds: 180,
+    });
+
+    // 1. Auto rule follows Paseo primary provider from config.metadataGeneration.providers ("codex")
+    const rule = await engine.saveRule({
+      name: "Model Picker Rule",
+      enabled: true,
+      event: "on_flag_change",
+      includeRemoteSync: false,
+      filter: { accountIds: [], flagChange: "starred" },
+      prompt: "Triage.",
+      executionMode: "safe_triage",
+      allowedActions: ["flag"],
+      sessionMode: "reuse_own",
+      autoArchive: false,
+      stopOnMatch: false,
+      allowCascade: false,
+      notifyPolicy: "silent",
+      timeoutSeconds: 180,
+    });
+
+    engine.start();
+    await service.updateMessage({ accountId, id: message.id, starred: true });
+    await engine.waitForIdle();
+
+    assert.equal(mock.createdAgents.length, 1);
+    const cfg1 = (mock.createdAgents[0].options as PaseoAgentCreateOptions).config;
+    assert.equal(cfg1.provider, "codex/gpt-5");
+    assert.equal(cfg1.thinkingOptionId, undefined);
+    const firstReuseId = mock.createdAgents[0].agentId;
+
+    // 2. Provider-only override ("gemini") falls back to listModels and passes supported thinkingOptionId
+    await engine.saveRule({
+      ...rule,
+      agentProvider: "gemini",
+      agentModel: undefined,
+      providerModel: undefined,
+      thinkingOptionId: "high",
+    });
+    assert.ok(
+      mock.archivedIds.includes(firstReuseId),
+      "changing provider/thinking must archive old reuse_own session",
+    );
+
+    await service.updateMessage({ accountId, id: message.id, starred: false });
+    await service.updateMessage({ accountId, id: message.id, starred: true });
+    await engine.waitForIdle();
+
+    assert.equal(mock.createdAgents.length, 2);
+    const cfg2 = (mock.createdAgents[1].options as PaseoAgentCreateOptions).config;
+    assert.equal(cfg2.provider, "gemini/gemini-2.5-pro");
+    assert.equal(cfg2.thinkingOptionId, "high");
+    const secondReuseId = mock.createdAgents[1].agentId;
+
+    // 3. Switching to explicit provider + model with unsupported thinkingOptionId omits thinkingOptionId
+    await engine.saveRule({
+      ...rule,
+      agentProvider: "codex",
+      agentModel: "gpt-5",
+      providerModel: "codex/gpt-5",
+      thinkingOptionId: "high",
+    });
+    assert.ok(mock.archivedIds.includes(secondReuseId));
+
+    await service.updateMessage({ accountId, id: message.id, starred: false });
+    await service.updateMessage({ accountId, id: message.id, starred: true });
+    await engine.waitForIdle();
+
+    assert.equal(mock.createdAgents.length, 3);
+    const cfg3 = (mock.createdAgents[2].options as PaseoAgentCreateOptions).config;
+    assert.equal(cfg3.provider, "codex/gpt-5");
+    assert.equal(cfg3.thinkingOptionId, undefined);
+
+    // 4. Client AgentModelPicker invariants (reuses automation model picker architecture)
+    const rootDir = fileURLToPath(new URL("..", import.meta.url).href);
+    const pickerSrc = await readFile(join(rootDir, "client/AgentModelPicker.tsx"), "utf8");
+    assert.ok(pickerSrc.includes("export const OverlayHost"));
+    assert.ok(pickerSrc.includes("computeAnchoredDropdownLayout"));
+    assert.ok(pickerSrc.includes("measureInWindow"));
+    assert.ok(pickerSrc.includes("export function usePaseoProviderCatalog"));
+    assert.ok(pickerSrc.includes("export function AgentModelPicker"));
+    assert.ok(pickerSrc.includes("useOverlayPortal"));
+    assert.ok(pickerSrc.includes("paseo.providers.subscribe"));
+    assert.ok(pickerSrc.includes("paseo.config?.get"));
+    assert.ok(pickerSrc.includes("paseo.providers.listModes"));
+  } finally {
+    engine.dispose();
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
   }
 });

@@ -10,6 +10,7 @@ import {
   Icon,
   Loading,
   Modal,
+  ScrollView,
   SettingsCard,
   SettingsRow,
   SettingsSelect,
@@ -18,8 +19,8 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import {
   clearTriggerRunsRpc,
   deleteTriggerRuleRpc,
@@ -46,11 +47,17 @@ import {
 } from "../shared/contracts";
 import { formatAccountDisplayLabel, formatAccountEmailLabel } from "../shared/format";
 import {
+  formatProviderSpec,
+  normalizeAgentModelFields,
+  parseRuleModelSelection,
+} from "../shared/provider-models";
+import {
   defaultActionsForAiMode,
   TRIGGER_RULE_TEMPLATES,
   type TriggerTemplateId,
 } from "../shared/settings";
 import { resolveEffectiveTriggerActions } from "../shared/triggers";
+import { AgentModelPicker, OverlayHost, type OverlayHostHandle } from "./AgentModelPicker";
 import { useEmailTranslation } from "./i18n";
 
 export const TRIGGERS_QUERY_KEY = ["email", "triggers"] as const;
@@ -66,17 +73,6 @@ const ALL_TRIGGER_ACTIONS: readonly TriggerAction[] = [
 
 const TEMPLATE_VARS_TEXT = "{{subject}}, {{from}}, {{to}}, {{folder}}, {{event}}";
 
-interface ProviderModelOption {
-  value: string;
-  label: string;
-  provider: string;
-}
-
-interface ProviderModeOption {
-  id: string;
-  label: string;
-}
-
 type AutomationTab = "rules" | "runs";
 
 type AutomationModalView =
@@ -90,6 +86,7 @@ interface AutomationsModalProps {
   onOpenChange: (open: boolean) => void;
   theme: PluginHostProps["theme"];
   navigation?: PluginHostNavigationActions;
+  hostId?: string;
   compact: boolean;
   accounts: readonly AccountPublic[];
   aiToolsEnabled: boolean;
@@ -120,6 +117,7 @@ export function AutomationsModal({
   onOpenChange,
   theme,
   navigation,
+  hostId,
   compact,
   accounts,
   aiToolsEnabled,
@@ -130,7 +128,10 @@ export function AutomationsModal({
   onOpenSettings,
 }: AutomationsModalProps) {
   const { t } = useEmailTranslation();
+  const { height: windowHeight } = useWindowDimensions();
   const [view, setView] = useState<AutomationModalView>({ kind: "workbench" });
+  const overlayHostRef = useRef<OverlayHostHandle | null>(null);
+  const lastScrollYRef = useRef(0);
 
   useEffect(() => {
     if (!open || !aiToolsEnabled) {
@@ -157,35 +158,76 @@ export function AutomationsModal({
     );
 
   const isChatView = effectiveView.kind === "chat";
+  const modalBodyHeight = Math.min(
+    600,
+    Math.max(260, windowHeight - 160),
+    Math.max(420, Math.round(windowHeight * 0.68)),
+  );
+
+  const workbenchNode = open ? (
+    <AutomationsWorkbench
+      theme={theme}
+      navigation={navigation}
+      hostId={hostId}
+      compact={compact}
+      accounts={accounts}
+      aiToolsEnabled={aiToolsEnabled}
+      aiPermissionMode={aiPermissionMode}
+      aiAllowedAccountIds={aiAllowedAccountIds}
+      syncIntervalMinutes={syncIntervalMinutes}
+      onEnableAutoSync={onEnableAutoSync}
+      onOpenSettings={onOpenSettings}
+      view={effectiveView}
+      onViewChange={setView}
+      onCloseModal={() => onOpenChange(false)}
+    />
+  ) : null;
 
   return (
     <Modal open={open} onOpenChange={onOpenChange} title={modalTitle} icon={modalIcon}>
       <Modal.Content
-        scrollable={!isChatView}
+        scrollable={false}
         style={isChatView ? styles.chatModalContent : undefined}
         contentContainerStyle={
           isChatView
-            ? { flex: 1, padding: compact ? 10 : 12, gap: 10 }
-            : { padding: compact ? 14 : 18, gap: 14 }
+            ? { flex: 1, padding: 0, gap: 0 }
+            : { padding: 0, gap: 0, height: modalBodyHeight }
         }
       >
-        {open ? (
-          <AutomationsWorkbench
-            theme={theme}
-            navigation={navigation}
-            compact={compact}
-            accounts={accounts}
-            aiToolsEnabled={aiToolsEnabled}
-            aiPermissionMode={aiPermissionMode}
-            aiAllowedAccountIds={aiAllowedAccountIds}
-            syncIntervalMinutes={syncIntervalMinutes}
-            onEnableAutoSync={onEnableAutoSync}
-            onOpenSettings={onOpenSettings}
-            view={effectiveView}
-            onViewChange={setView}
-            onCloseModal={() => onOpenChange(false)}
-          />
-        ) : null}
+        <OverlayHost ref={overlayHostRef}>
+          {isChatView ? (
+            <View
+              style={[
+                styles.chatBodyWrap,
+                { padding: compact ? 10 : 12, gap: 10 },
+              ]}
+            >
+              {workbenchNode}
+            </View>
+          ) : (
+            <ScrollView
+              style={styles.modalScroll}
+              contentContainerStyle={{ padding: compact ? 14 : 18, gap: 14 }}
+              keyboardShouldPersistTaps="handled"
+              scrollEventThrottle={16}
+              onScrollBeginDrag={() => {
+                overlayHostRef.current?.dismiss();
+              }}
+              onScroll={(e) => {
+                const nextY = e.nativeEvent.contentOffset.y;
+                if (
+                  Math.abs(nextY - lastScrollYRef.current) > 2 &&
+                  overlayHostRef.current?.hasOverlay()
+                ) {
+                  overlayHostRef.current.dismiss();
+                }
+                lastScrollYRef.current = nextY;
+              }}
+            >
+              {workbenchNode}
+            </ScrollView>
+          )}
+        </OverlayHost>
       </Modal.Content>
     </Modal>
   );
@@ -194,6 +236,7 @@ export function AutomationsModal({
 interface AutomationsWorkbenchProps {
   theme: PluginHostProps["theme"];
   navigation?: PluginHostNavigationActions;
+  hostId?: string;
   compact: boolean;
   accounts: readonly AccountPublic[];
   aiToolsEnabled: boolean;
@@ -210,6 +253,7 @@ interface AutomationsWorkbenchProps {
 function AutomationsWorkbench({
   theme,
   navigation,
+  hostId,
   compact,
   accounts,
   aiToolsEnabled,
@@ -253,55 +297,6 @@ function AutomationsWorkbench({
       void queryClient.invalidateQueries({ queryKey: TRIGGERS_QUERY_KEY });
     }
   });
-
-  const providersQuery = useQuery({
-    queryKey: ["email", "triggers", "providers"],
-    queryFn: async () => {
-      const snap = await paseo.providers.snapshot();
-      return snap.entries ?? [];
-    },
-    staleTime: 60_000,
-    enabled: aiToolsEnabled,
-  });
-
-  const { modelOptions, modesByProvider, hostDefaultModel } = useMemo(() => {
-    const models: ProviderModelOption[] = [];
-    const modesMap = new Map<string, ProviderModeOption[]>();
-    const seen = new Set<string>();
-    let detectedDefault = "";
-
-    for (const entry of providersQuery.data ?? []) {
-      const providerId = entry.provider;
-      const providerLabel = entry.label || providerId;
-      if (Array.isArray(entry.modes) && entry.modes.length > 0) {
-        modesMap.set(
-          providerId,
-          entry.modes.map((m) => ({ id: m.id, label: m.label || m.id })),
-        );
-      }
-      const entryModels = entry.models ?? [];
-      if (!detectedDefault && entry.enabled !== false && entryModels.length > 0) {
-        const preferred =
-          entryModels.find((m) => m.isDefault && m.isSelectable !== false) ??
-          entryModels.find((m) => m.isSelectable !== false) ??
-          entryModels[0];
-        if (preferred?.id) {
-          detectedDefault = `${providerId}/${preferred.id}`;
-        }
-      }
-      for (const m of entryModels) {
-        const val = `${providerId}/${m.id}`;
-        if (seen.has(val)) continue;
-        seen.add(val);
-        models.push({
-          value: val,
-          label: `${providerLabel} / ${m.label || m.id}`,
-          provider: providerId,
-        });
-      }
-    }
-    return { modelOptions: models, modesByProvider: modesMap, hostDefaultModel: detectedDefault };
-  }, [providersQuery.data]);
 
   const workspacesQuery = useQuery({
     queryKey: ["email", "triggers", "workspaces"],
@@ -374,6 +369,9 @@ function AutomationsWorkbench({
           rule.enabled && rule.providerModel && !isValidProviderModel(rule.providerModel)
             ? undefined
             : rule.providerModel,
+        agentProvider: rule.agentProvider,
+        agentModel: rule.agentModel,
+        thinkingOptionId: rule.thinkingOptionId,
         workspaceId: rule.workspaceId,
         agentModeId: rule.agentModeId,
         stopOnMatch: rule.stopOnMatch,
@@ -674,18 +672,17 @@ function AutomationsWorkbench({
       <AutomationRuleEditorView
         key={view.mode === "edit" ? `edit:${view.rule.id}` : `new:${view.templateId ?? "custom"}`}
         theme={theme}
+        hostId={hostId}
         compact={compact}
         initialRule={view.mode === "edit" ? view.rule : null}
         initialTemplateId={view.mode === "new" ? view.templateId : undefined}
-        hostDefaultModel={data?.config.defaultProviderModel || hostDefaultModel}
+        globalDefaultProviderModel={data?.config.defaultProviderModel ?? ""}
         aiPermissionMode={aiPermissionMode}
         aiAllowedAccountIds={aiAllowedAccountIds}
         syncIntervalMinutes={syncIntervalMinutes}
         onEnableAutoSync={onEnableAutoSync}
         allAccounts={accounts}
         allowedAccounts={allowedAccounts}
-        modelOptions={modelOptions}
-        modesByProvider={modesByProvider}
         workspaces={workspacesQuery.data ?? []}
         agents={agentsQuery.data ?? []}
         saving={saveRuleMutation.isPending}
@@ -1602,18 +1599,17 @@ function AutomationRunChatView({
 
 interface AutomationRuleEditorViewProps {
   theme: PluginHostProps["theme"];
+  hostId?: string;
   compact: boolean;
   initialRule: TriggerRule | null;
   initialTemplateId?: TriggerTemplateId;
-  hostDefaultModel: string;
+  globalDefaultProviderModel: string;
   aiPermissionMode: AiPermissionMode;
   aiAllowedAccountIds: readonly string[];
   syncIntervalMinutes: number;
   onEnableAutoSync?: () => Promise<void> | void;
   allAccounts: readonly AccountPublic[];
   allowedAccounts: readonly AccountPublic[];
-  modelOptions: readonly ProviderModelOption[];
-  modesByProvider: ReadonlyMap<string, ProviderModeOption[]>;
   workspaces: ReadonlyArray<{ id: string; name?: string | null; workspaceDirectory?: string | null }>;
   agents: ReadonlyArray<{
     agent: { id: string; title?: string | null; cwd?: string | null; status?: string };
@@ -1627,17 +1623,16 @@ interface AutomationRuleEditorViewProps {
 
 function AutomationRuleEditorView({
   theme,
+  hostId,
   initialRule,
   initialTemplateId,
-  hostDefaultModel,
+  globalDefaultProviderModel,
   aiPermissionMode,
   aiAllowedAccountIds,
   syncIntervalMinutes,
   onEnableAutoSync,
   allAccounts,
   allowedAccounts,
-  modelOptions,
-  modesByProvider,
   workspaces,
   agents,
   saving,
@@ -1722,15 +1717,11 @@ function AutomationRuleEditorView({
     initialRule?.sessionMode ?? "fresh",
   );
   const [autoArchive, setAutoArchive] = useState(initialRule?.autoArchive ?? true);
+  const initialModel = parseRuleModelSelection(initialRule);
   const [targetAgentId, setTargetAgentId] = useState(initialRule?.targetAgentId ?? "");
-  const [providerModel, setProviderModel] = useState(initialRule?.providerModel ?? "");
-  const [customModelMode, setCustomModelMode] = useState(
-    Boolean(
-      initialRule?.providerModel &&
-        (modelOptions.length === 0 ||
-          !modelOptions.some((m) => m.value === initialRule.providerModel)),
-    ),
-  );
+  const [agentProvider, setAgentProvider] = useState(initialModel.provider);
+  const [agentModel, setAgentModel] = useState(initialModel.model);
+  const [thinkingOptionId, setThinkingOptionId] = useState(initialModel.thinkingOptionId);
   const [workspaceId, setWorkspaceId] = useState(initialRule?.workspaceId ?? "");
   const [agentModeId, setAgentModeId] = useState(initialRule?.agentModeId ?? "");
   const [stopOnMatch, setStopOnMatch] = useState(initialRule?.stopOnMatch ?? false);
@@ -1757,7 +1748,12 @@ function AutomationRuleEditorView({
       (initialRule.executionMode !== "safe_triage" ||
         initialRule.sessionMode !== "fresh" ||
         !initialRule.autoArchive ||
-        Boolean(initialRule.providerModel) ||
+        Boolean(
+          initialModel.provider ||
+            initialModel.model ||
+            initialModel.thinkingOptionId ||
+            initialRule.agentModeId,
+        ) ||
         initialRule.stopOnMatch ||
         initialRule.allowCascade ||
         initialRule.includeRemoteSync),
@@ -1795,16 +1791,6 @@ function AutomationRuleEditorView({
     return Array.from(map.entries()).map(([path, label]) => ({ path, label }));
   }, [allowedAccounts, accountIds]);
 
-  const effectiveProvider = useMemo(() => {
-    const pm = providerModel.trim() || hostDefaultModel.trim();
-    const slash = pm.indexOf("/");
-    return slash > 0 ? pm.slice(0, slash) : "";
-  }, [providerModel, hostDefaultModel]);
-
-  const availableAgentModes = useMemo(() => {
-    return effectiveProvider ? modesByProvider.get(effectiveProvider) ?? [] : [];
-  }, [effectiveProvider, modesByProvider]);
-
   const allowedAccountIdSet = useMemo(
     () => new Set(allowedAccounts.map((a) => a.id)),
     [allowedAccounts],
@@ -1841,11 +1827,6 @@ function AutomationRuleEditorView({
     setAccountIds((prev) => prev.filter((id) => !excludedSelectedAccountSet.has(id)));
   };
 
-  const providerModelInvalid =
-    sessionMode !== "existing_agent" &&
-    providerModel.trim().length > 0 &&
-    !isValidProviderModel(providerModel);
-
   const { cappedActions } = useMemo(
     () => resolveEffectiveTriggerActions(allowedActions, aiPermissionMode),
     [allowedActions, aiPermissionMode],
@@ -1880,13 +1861,16 @@ function AutomationRuleEditorView({
       setErrorText(t("triggers.validationTargetAgentRequired"));
       return;
     }
-    if (providerModelInvalid) {
-      setShowAdvanced(true);
-      setErrorText(t("triggers.validationProviderModelInvalid"));
-      return;
-    }
     setErrorText(null);
     const cleanedAccountIds = accountIds.filter((id) => !excludedSelectedAccountSet.has(id));
+    const normalizedModel =
+      sessionMode !== "existing_agent"
+        ? normalizeAgentModelFields(agentProvider, agentModel)
+        : {};
+    const combinedProviderModel =
+      normalizedModel.provider && normalizedModel.model
+        ? formatProviderSpec(normalizedModel.provider, normalizedModel.model)
+        : "";
     onSave({
       ...(initialRule ? { id: initialRule.id } : {}),
       name: name.trim(),
@@ -1910,8 +1894,11 @@ function AutomationRuleEditorView({
       sessionMode,
       autoArchive,
       ...(sessionMode === "existing_agent" ? { targetAgentId: targetAgentId.trim() } : {}),
-      ...(sessionMode !== "existing_agent" && providerModel.trim()
-        ? { providerModel: providerModel.trim() }
+      ...(combinedProviderModel ? { providerModel: combinedProviderModel } : {}),
+      ...(normalizedModel.provider ? { agentProvider: normalizedModel.provider } : {}),
+      ...(normalizedModel.model ? { agentModel: normalizedModel.model } : {}),
+      ...(sessionMode !== "existing_agent" && thinkingOptionId.trim()
+        ? { thinkingOptionId: thinkingOptionId.trim() }
         : {}),
       ...(executionMode === "full_agent" && sessionMode !== "existing_agent" && workspaceId.trim()
         ? { workspaceId: workspaceId.trim() }
@@ -1944,21 +1931,6 @@ function AutomationRuleEditorView({
     }
     return base;
   }, [customMailboxes, t]);
-
-  const modelOverrideSelectValue = customModelMode
-    ? "__custom__"
-    : providerModel || "__default__";
-
-  const modelOverrideOptions = useMemo(() => {
-    const defaultLabel = hostDefaultModel
-      ? t("triggers.modelFollowPaseo", { model: hostDefaultModel })
-      : t("triggers.modelFollowPaseoAuto");
-    return [
-      { label: defaultLabel, value: "__default__" },
-      ...modelOptions.map((m) => ({ label: m.label, value: m.value })),
-      { label: t("triggers.defaultModelCustom"), value: "__custom__" },
-    ];
-  }, [hostDefaultModel, modelOptions, t]);
 
   const globalModeLabel =
     aiPermissionMode === "read_only"
@@ -2730,69 +2702,31 @@ function AutomationRuleEditorView({
                           />
                         </SettingsRow>
                       )}
-
-                      {availableAgentModes.length > 0 ? (
-                        <SettingsSelect
-                          label={t("triggers.agentModeLabel")}
-                          value={agentModeId || "__default__"}
-                          options={[
-                            { label: t("triggers.agentModeDefault"), value: "__default__" },
-                            ...availableAgentModes.map((m) => ({ label: m.label, value: m.id })),
-                          ]}
-                          onValueChange={(next) => {
-                            setAgentModeId(next === "__default__" ? "" : next);
-                          }}
-                        />
-                      ) : null}
                     </>
                   ) : null}
 
-                  <SettingsSelect
-                    label={t("triggers.modelOverrideLabel")}
-                    value={modelOverrideSelectValue}
-                    options={modelOverrideOptions}
-                    onValueChange={(next) => {
-                      if (next === "__custom__") {
-                        setCustomModelMode(true);
-                      } else if (next === "__default__") {
-                        setCustomModelMode(false);
-                        setProviderModel("");
-                      } else {
-                        setCustomModelMode(false);
-                        setProviderModel(next);
-                      }
-                    }}
-                  />
-
-                  {customModelMode ? (
-                    <SettingsRow
-                      label={t("triggers.defaultModelCustom")}
-                      error={
-                        providerModelInvalid ? t("triggers.validationProviderModelInvalid") : null
-                      }
-                    >
-                      <TextInput
-                        value={providerModel}
-                        onChangeText={(text) => {
-                          setProviderModel(text);
-                          if (errorText) setErrorText(null);
-                        }}
-                        placeholder={t("triggers.defaultModelPlaceholder")}
-                        placeholderTextColor={theme.colors.foregroundMuted}
-                        style={[
-                          styles.textInput,
-                          {
-                            color: theme.colors.foreground,
-                            backgroundColor: theme.colors.surface0,
-                            borderColor: providerModelInvalid
-                              ? theme.colors.statusDanger
-                              : theme.colors.border,
-                            fontSize: fontSizeSm,
-                          },
-                        ]}
-                      />
-                    </SettingsRow>
-                  ) : null}
+                  <SettingsRow label={t("triggers.modelOverrideLabel")}>
+                    <AgentModelPicker
+                      compact
+                      hostId={hostId}
+                      open={showAdvanced}
+                      provider={agentProvider}
+                      model={agentModel}
+                      thinking={thinkingOptionId}
+                      modeId={executionMode === "full_agent" ? agentModeId : undefined}
+                      defaultProviderModel={globalDefaultProviderModel}
+                      onChange={(next) => {
+                        setAgentProvider(next.provider);
+                        setAgentModel(next.model);
+                        setThinkingOptionId(next.thinking);
+                        if (next.modeId !== undefined) {
+                          setAgentModeId(next.modeId);
+                        }
+                        if (errorText) setErrorText(null);
+                      }}
+                      theme={theme}
+                    />
+                  </SettingsRow>
                 </>
               )}
 
@@ -3093,6 +3027,15 @@ const styles = StyleSheet.create({
   },
   chatModalContent: {
     flex: 1,
+    minHeight: 0,
+  },
+  chatBodyWrap: {
+    flex: 1,
+    minHeight: 0,
+  },
+  modalScroll: {
+    flex: 1,
+    minHeight: 0,
   },
   chatViewRoot: {
     flex: 1,
