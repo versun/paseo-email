@@ -1,0 +1,3124 @@
+import {
+  type PluginHostNavigationActions,
+  type PluginHostProps,
+  usePaseo,
+  useRpc,
+  useSubscription,
+} from "@getpaseo/plugin/client";
+import {
+  AgentChat,
+  Icon,
+  Loading,
+  Modal,
+  SettingsCard,
+  SettingsRow,
+  SettingsSelect,
+  SettingsSwitch,
+  TextInput,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  clearTriggerRunsRpc,
+  deleteTriggerRuleRpc,
+  emailEventsSub,
+  getTriggersStateRpc,
+  isValidProviderModel,
+  reorderTriggerRulesRpc,
+  resetTriggerRuleSessionRpc,
+  retryTriggerRunRpc,
+  saveTriggerRuleRpc,
+  type AccountPublic,
+  type AiPermissionMode,
+  type StoredFolder,
+  type TriggerAction,
+  type TriggerEventType,
+  type TriggerExecutionMode,
+  type TriggerFlagChange,
+  type TriggerNotifyPolicy,
+  type TriggerRule,
+  type TriggerRuleInput,
+  type TriggerRunRecord,
+  type TriggerRunStatus,
+  type TriggerSessionMode,
+} from "../shared/contracts";
+import { formatAccountDisplayLabel, formatAccountEmailLabel } from "../shared/format";
+import {
+  defaultActionsForAiMode,
+  TRIGGER_RULE_TEMPLATES,
+  type TriggerTemplateId,
+} from "../shared/settings";
+import { resolveEffectiveTriggerActions } from "../shared/triggers";
+import { useEmailTranslation } from "./i18n";
+
+export const TRIGGERS_QUERY_KEY = ["email", "triggers"] as const;
+
+const ALL_TRIGGER_ACTIONS: readonly TriggerAction[] = [
+  "move",
+  "flag",
+  "save_draft",
+  "send",
+  "reply",
+  "forward",
+];
+
+const TEMPLATE_VARS_TEXT = "{{subject}}, {{from}}, {{to}}, {{folder}}, {{event}}";
+
+interface ProviderModelOption {
+  value: string;
+  label: string;
+  provider: string;
+}
+
+interface ProviderModeOption {
+  id: string;
+  label: string;
+}
+
+type AutomationTab = "rules" | "runs";
+
+type AutomationModalView =
+  | { kind: "workbench" }
+  | { kind: "editor"; mode: "new"; templateId?: TriggerTemplateId }
+  | { kind: "editor"; mode: "edit"; rule: TriggerRule }
+  | { kind: "chat"; run: TriggerRunRecord; likelyArchived: boolean };
+
+interface AutomationsModalProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  theme: PluginHostProps["theme"];
+  navigation?: PluginHostNavigationActions;
+  compact: boolean;
+  accounts: readonly AccountPublic[];
+  aiToolsEnabled: boolean;
+  aiPermissionMode: AiPermissionMode;
+  aiAllowedAccountIds: readonly string[];
+  syncIntervalMinutes?: number;
+  onEnableAutoSync?: () => Promise<void> | void;
+  onOpenSettings: () => void;
+}
+
+function formatDuration(ms?: number): string {
+  if (ms === undefined || !Number.isFinite(ms)) return "";
+  if (ms < 1000) return `${ms}ms`;
+  const secs = Math.round(ms / 100) / 10;
+  return `${secs}s`;
+}
+
+function formatRunTime(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function AutomationsModal({
+  open,
+  onOpenChange,
+  theme,
+  navigation,
+  compact,
+  accounts,
+  aiToolsEnabled,
+  aiPermissionMode,
+  aiAllowedAccountIds,
+  syncIntervalMinutes = 5,
+  onEnableAutoSync,
+  onOpenSettings,
+}: AutomationsModalProps) {
+  const { t } = useEmailTranslation();
+  const [view, setView] = useState<AutomationModalView>({ kind: "workbench" });
+
+  useEffect(() => {
+    if (!open || !aiToolsEnabled) {
+      setView({ kind: "workbench" });
+    }
+  }, [open, aiToolsEnabled]);
+
+  const effectiveView: AutomationModalView = aiToolsEnabled ? view : { kind: "workbench" };
+
+  const modalTitle =
+    effectiveView.kind === "editor"
+      ? effectiveView.mode === "edit"
+        ? t("triggers.editRuleTitle")
+        : t("triggers.newRuleTitle")
+      : effectiveView.kind === "chat"
+        ? t("triggers.runChatTitle")
+        : t("triggers.workbenchTitle");
+
+  const modalIcon =
+    effectiveView.kind === "chat" ? (
+      <Icon name="MessageSquare" size={16} color={theme.colors.accent} />
+    ) : (
+      <Icon name="Zap" size={16} color={theme.colors.accent} />
+    );
+
+  const isChatView = effectiveView.kind === "chat";
+
+  return (
+    <Modal open={open} onOpenChange={onOpenChange} title={modalTitle} icon={modalIcon}>
+      <Modal.Content
+        scrollable={!isChatView}
+        style={isChatView ? styles.chatModalContent : undefined}
+        contentContainerStyle={
+          isChatView
+            ? { flex: 1, padding: compact ? 10 : 12, gap: 10 }
+            : { padding: compact ? 14 : 18, gap: 14 }
+        }
+      >
+        {open ? (
+          <AutomationsWorkbench
+            theme={theme}
+            navigation={navigation}
+            compact={compact}
+            accounts={accounts}
+            aiToolsEnabled={aiToolsEnabled}
+            aiPermissionMode={aiPermissionMode}
+            aiAllowedAccountIds={aiAllowedAccountIds}
+            syncIntervalMinutes={syncIntervalMinutes}
+            onEnableAutoSync={onEnableAutoSync}
+            onOpenSettings={onOpenSettings}
+            view={effectiveView}
+            onViewChange={setView}
+            onCloseModal={() => onOpenChange(false)}
+          />
+        ) : null}
+      </Modal.Content>
+    </Modal>
+  );
+}
+
+interface AutomationsWorkbenchProps {
+  theme: PluginHostProps["theme"];
+  navigation?: PluginHostNavigationActions;
+  compact: boolean;
+  accounts: readonly AccountPublic[];
+  aiToolsEnabled: boolean;
+  aiPermissionMode: AiPermissionMode;
+  aiAllowedAccountIds: readonly string[];
+  syncIntervalMinutes: number;
+  onEnableAutoSync?: () => Promise<void> | void;
+  onOpenSettings: () => void;
+  view: AutomationModalView;
+  onViewChange: (next: AutomationModalView) => void;
+  onCloseModal: () => void;
+}
+
+function AutomationsWorkbench({
+  theme,
+  navigation,
+  compact,
+  accounts,
+  aiToolsEnabled,
+  aiPermissionMode,
+  aiAllowedAccountIds,
+  syncIntervalMinutes,
+  onEnableAutoSync,
+  onOpenSettings,
+  view,
+  onViewChange,
+  onCloseModal,
+}: AutomationsWorkbenchProps) {
+  const { t } = useEmailTranslation();
+  const toast = useToast();
+  const paseo = usePaseo();
+  const queryClient = useQueryClient();
+
+  const fetchTriggersState = useRpc(getTriggersStateRpc);
+  const saveRuleRpc = useRpc(saveTriggerRuleRpc);
+  const deleteRuleRpc = useRpc(deleteTriggerRuleRpc);
+  const reorderRulesRpc = useRpc(reorderTriggerRulesRpc);
+  const resetSessionRpc = useRpc(resetTriggerRuleSessionRpc);
+  const retryRunRpc = useRpc(retryTriggerRunRpc);
+  const clearRunsRpc = useRpc(clearTriggerRunsRpc);
+
+  const [activeTab, setActiveTab] = useState<AutomationTab>("rules");
+  const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string | null>(null);
+  const [confirmClearRuns, setConfirmClearRuns] = useState(false);
+  const [visibleRunCount, setVisibleRunCount] = useState(12);
+  const [enablingAutoSync, setEnablingAutoSync] = useState(false);
+
+  const triggersQuery = useQuery({
+    queryKey: TRIGGERS_QUERY_KEY,
+    queryFn: () => fetchTriggersState({}),
+    staleTime: 10_000,
+    enabled: aiToolsEnabled,
+  });
+
+  useSubscription(emailEventsSub, {}, (event) => {
+    if (event.type === "triggersUpdated") {
+      void queryClient.invalidateQueries({ queryKey: TRIGGERS_QUERY_KEY });
+    }
+  });
+
+  const providersQuery = useQuery({
+    queryKey: ["email", "triggers", "providers"],
+    queryFn: async () => {
+      const snap = await paseo.providers.snapshot();
+      return snap.entries ?? [];
+    },
+    staleTime: 60_000,
+    enabled: aiToolsEnabled,
+  });
+
+  const { modelOptions, modesByProvider, hostDefaultModel } = useMemo(() => {
+    const models: ProviderModelOption[] = [];
+    const modesMap = new Map<string, ProviderModeOption[]>();
+    const seen = new Set<string>();
+    let detectedDefault = "";
+
+    for (const entry of providersQuery.data ?? []) {
+      const providerId = entry.provider;
+      const providerLabel = entry.label || providerId;
+      if (Array.isArray(entry.modes) && entry.modes.length > 0) {
+        modesMap.set(
+          providerId,
+          entry.modes.map((m) => ({ id: m.id, label: m.label || m.id })),
+        );
+      }
+      const entryModels = entry.models ?? [];
+      if (!detectedDefault && entry.enabled !== false && entryModels.length > 0) {
+        const preferred =
+          entryModels.find((m) => m.isDefault && m.isSelectable !== false) ??
+          entryModels.find((m) => m.isSelectable !== false) ??
+          entryModels[0];
+        if (preferred?.id) {
+          detectedDefault = `${providerId}/${preferred.id}`;
+        }
+      }
+      for (const m of entryModels) {
+        const val = `${providerId}/${m.id}`;
+        if (seen.has(val)) continue;
+        seen.add(val);
+        models.push({
+          value: val,
+          label: `${providerLabel} / ${m.label || m.id}`,
+          provider: providerId,
+        });
+      }
+    }
+    return { modelOptions: models, modesByProvider: modesMap, hostDefaultModel: detectedDefault };
+  }, [providersQuery.data]);
+
+  const workspacesQuery = useQuery({
+    queryKey: ["email", "triggers", "workspaces"],
+    queryFn: async () => {
+      const res = await paseo.workspaces.list();
+      return res.entries ?? [];
+    },
+    staleTime: 30_000,
+    enabled: aiToolsEnabled,
+  });
+
+  const agentsQuery = useQuery({
+    queryKey: ["email", "triggers", "agents"],
+    queryFn: async () => {
+      const res = await paseo.agents.list();
+      return (res.entries ?? []).filter((e) => !e.agent.archivedAt);
+    },
+    staleTime: 15_000,
+    enabled: aiToolsEnabled,
+  });
+
+  const allowedAccounts = useMemo(() => {
+    if (aiAllowedAccountIds.length === 0) return accounts;
+    const set = new Set(aiAllowedAccountIds);
+    return accounts.filter((a) => set.has(a.id));
+  }, [accounts, aiAllowedAccountIds]);
+
+  const allowedAccountIdSet = useMemo(
+    () => new Set(allowedAccounts.map((a) => a.id)),
+    [allowedAccounts],
+  );
+  const allAccountIdSet = useMemo(() => new Set(accounts.map((a) => a.id)), [accounts]);
+
+  const data = triggersQuery.data;
+  const rules = data?.rules ?? [];
+  const runs = data?.runs ?? [];
+
+  const invalidateTriggers = () => {
+    void queryClient.invalidateQueries({ queryKey: TRIGGERS_QUERY_KEY });
+  };
+
+  const saveRuleMutation = useMutation({
+    mutationFn: (input: TriggerRuleInput) => saveRuleRpc(input),
+    onSuccess: () => {
+      invalidateTriggers();
+      onViewChange({ kind: "workbench" });
+      toast.show(t("triggers.saveRuleSuccess"), { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("settings.saveError"));
+    },
+  });
+
+  const toggleRuleMutation = useMutation({
+    mutationFn: (rule: TriggerRule) =>
+      saveRuleRpc({
+        id: rule.id,
+        name: rule.name,
+        enabled: !rule.enabled,
+        event: rule.event,
+        includeRemoteSync: rule.includeRemoteSync,
+        filter: rule.filter,
+        prompt: rule.prompt,
+        executionMode: rule.executionMode,
+        allowedActions: rule.allowedActions,
+        sessionMode: rule.sessionMode,
+        autoArchive: rule.autoArchive,
+        targetAgentId: rule.targetAgentId,
+        providerModel:
+          rule.enabled && rule.providerModel && !isValidProviderModel(rule.providerModel)
+            ? undefined
+            : rule.providerModel,
+        workspaceId: rule.workspaceId,
+        agentModeId: rule.agentModeId,
+        stopOnMatch: rule.stopOnMatch,
+        allowCascade: rule.allowCascade,
+        notifyPolicy: rule.notifyPolicy,
+        timeoutSeconds: rule.timeoutSeconds,
+      }),
+    onSuccess: () => {
+      invalidateTriggers();
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("settings.saveError"));
+    },
+  });
+
+  const deleteRuleMutation = useMutation({
+    mutationFn: (id: string) => deleteRuleRpc({ id }),
+    onSuccess: () => {
+      setConfirmDeleteRuleId(null);
+      invalidateTriggers();
+      toast.show(t("triggers.deleteRuleSuccess"), { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("settings.saveError"));
+    },
+  });
+
+  const reorderMutation = useMutation({
+    mutationFn: (ruleIds: string[]) => reorderRulesRpc({ ruleIds }),
+    onSuccess: () => {
+      invalidateTriggers();
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("settings.saveError"));
+    },
+  });
+
+  const resetSessionMutation = useMutation({
+    mutationFn: (id: string) => resetSessionRpc({ id }),
+    onSuccess: () => {
+      invalidateTriggers();
+      toast.show(t("triggers.resetSessionSuccess"), { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("settings.saveError"));
+    },
+  });
+
+  const retryRunMutation = useMutation({
+    mutationFn: (runId: string) => retryRunRpc({ runId }),
+    onSuccess: () => {
+      invalidateTriggers();
+      toast.show(t("triggers.runRetriedToast"), { variant: "success" });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("settings.saveError"));
+    },
+  });
+
+  const clearRunsMutation = useMutation({
+    mutationFn: () => clearRunsRpc({}),
+    onSuccess: (res) => {
+      setConfirmClearRuns(false);
+      invalidateTriggers();
+      toast.show(t("triggers.runsClearedToast", { count: res.cleared }), {
+        variant: "success",
+      });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : t("settings.saveError"));
+    },
+  });
+
+  const fontSizeSm = theme.fontSize?.sm ?? 12;
+  const fontSizeBase = theme.fontSize?.base ?? 14;
+
+  const eventLabel = (ev: TriggerEventType): string => {
+    switch (ev) {
+      case "on_receive":
+        return t("triggers.eventReceive");
+      case "on_sent":
+        return t("triggers.eventSent");
+      case "on_move":
+        return t("triggers.eventMove");
+      case "on_flag_change":
+        return t("triggers.eventFlagChange");
+    }
+  };
+
+  const sessionLabel = (mode: TriggerSessionMode): string => {
+    switch (mode) {
+      case "fresh":
+        return t("triggers.sessionFresh");
+      case "reuse_own":
+        return t("triggers.sessionReuseOwn");
+      case "existing_agent":
+        return t("triggers.sessionExisting");
+    }
+  };
+
+  const actionLabel = (action: TriggerAction): string => {
+    switch (action) {
+      case "move":
+        return t("triggers.actionMove");
+      case "flag":
+        return t("triggers.actionFlag");
+      case "save_draft":
+        return t("triggers.actionSaveDraft");
+      case "send":
+        return t("triggers.actionSend");
+      case "reply":
+        return t("triggers.actionReply");
+      case "forward":
+        return t("triggers.actionForward");
+    }
+  };
+
+  const templateTitle = (id: TriggerTemplateId): string => {
+    switch (id) {
+      case "spam_triage":
+        return t("triggers.tplSpamTriageName");
+      case "important_alert":
+        return t("triggers.tplImportantAlertName");
+      case "draft_reply":
+        return t("triggers.tplDraftReplyName");
+      case "custom":
+        return t("triggers.tplCustomName");
+    }
+  };
+
+  const statusMeta = (status: TriggerRunStatus): { label: string; color: string } => {
+    switch (status) {
+      case "completed":
+        return { label: t("triggers.statusCompleted"), color: theme.colors.statusSuccess };
+      case "running":
+        return { label: t("triggers.statusRunning"), color: theme.colors.accent };
+      case "queued":
+        return { label: t("triggers.statusQueued"), color: theme.colors.accent };
+      case "awaiting_permission":
+        return {
+          label: t("triggers.statusAwaitingPermission"),
+          color: theme.colors.statusWarning,
+        };
+      case "failed":
+        return { label: t("triggers.statusFailed"), color: theme.colors.statusDanger };
+      case "timeout":
+        return { label: t("triggers.statusTimeout"), color: theme.colors.statusDanger };
+      case "canceled":
+        return { label: t("triggers.statusCanceled"), color: theme.colors.foregroundMuted };
+    }
+  };
+
+  const handleMoveRule = (index: number, delta: -1 | 1) => {
+    const targetIdx = index + delta;
+    if (targetIdx < 0 || targetIdx >= rules.length) return;
+    const ids = rules.map((r) => r.id);
+    const [moved] = ids.splice(index, 1);
+    ids.splice(targetIdx, 0, moved);
+    reorderMutation.mutate(ids);
+  };
+
+  const handleInspectRunAgent = (run: TriggerRunRecord) => {
+    if (!run.agentId) return;
+    if (Boolean(AgentChat)) {
+      const rule = rules.find((r) => r.id === run.ruleId);
+      const likelyArchived =
+        run.sessionMode === "fresh" &&
+        run.status !== "running" &&
+        run.status !== "awaiting_permission" &&
+        (rule?.autoArchive ?? true);
+      onViewChange({ kind: "chat", run, likelyArchived });
+    } else if (navigation?.openAgent) {
+      navigation.openAgent({ agentId: run.agentId });
+    }
+  };
+
+  if (!aiToolsEnabled) {
+    return (
+      <SettingsCard>
+        <View style={styles.disabledCard}>
+          <Icon name="Info" size={18} color={theme.colors.foregroundMuted} />
+          <Text
+            style={{
+              fontSize: fontSizeSm,
+              color: theme.colors.foregroundMuted,
+              textAlign: "center",
+            }}
+          >
+            {t("triggers.disabledByAiHint")}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={onOpenSettings}
+            style={[styles.primaryChipBtn, { backgroundColor: theme.colors.accent }]}
+          >
+            <Icon name="Settings" size={13} color={theme.colors.accentForeground} />
+            <Text
+              style={{
+                color: theme.colors.accentForeground,
+                fontSize: fontSizeSm,
+                fontWeight: "600",
+              }}
+            >
+              {t("triggers.openSettingsAction")}
+            </Text>
+          </Pressable>
+        </View>
+      </SettingsCard>
+    );
+  }
+
+  if (triggersQuery.isLoading && !data) {
+    return (
+      <SettingsCard>
+        <View style={styles.loadingRow}>
+          <Loading />
+          <Text style={{ fontSize: fontSizeSm, color: theme.colors.foregroundMuted }}>
+            {t("app.loading")}
+          </Text>
+        </View>
+      </SettingsCard>
+    );
+  }
+
+  if (triggersQuery.isError && !data) {
+    return (
+      <SettingsCard>
+        <View style={styles.disabledCard}>
+          <Icon name="AlertCircle" size={22} color={theme.colors.statusDanger} />
+          <Text
+            style={{
+              color: theme.colors.foreground,
+              fontSize: fontSizeBase,
+              fontWeight: "600",
+              textAlign: "center",
+            }}
+          >
+            {t("triggers.loadError")}
+          </Text>
+          <Text
+            style={{
+              fontSize: fontSizeSm,
+              color: theme.colors.foregroundMuted,
+              textAlign: "center",
+            }}
+          >
+            {triggersQuery.error instanceof Error
+              ? triggersQuery.error.message
+              : t("triggers.loadErrorHint")}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            disabled={triggersQuery.isFetching}
+            onPress={() => void triggersQuery.refetch()}
+            style={[
+              styles.primaryChipBtn,
+              {
+                backgroundColor: theme.colors.accent,
+                opacity: triggersQuery.isFetching ? 0.5 : 1,
+              },
+            ]}
+          >
+            <Icon name="RefreshCw" size={13} color={theme.colors.accentForeground} />
+            <Text
+              style={{
+                color: theme.colors.accentForeground,
+                fontSize: fontSizeSm,
+                fontWeight: "600",
+              }}
+            >
+              {t("app.retry")}
+            </Text>
+          </Pressable>
+        </View>
+      </SettingsCard>
+    );
+  }
+
+  if (view.kind === "chat" && view.run.agentId) {
+    return (
+      <AutomationRunChatView
+        theme={theme}
+        run={view.run}
+        likelyArchived={view.likelyArchived}
+        navigation={navigation}
+        onBack={() => onViewChange({ kind: "workbench" })}
+        onOpenInPaseo={(agentId) => {
+          onViewChange({ kind: "workbench" });
+          onCloseModal();
+          navigation?.openAgent?.({ agentId });
+        }}
+      />
+    );
+  }
+
+  if (view.kind === "editor") {
+    return (
+      <AutomationRuleEditorView
+        key={view.mode === "edit" ? `edit:${view.rule.id}` : `new:${view.templateId ?? "custom"}`}
+        theme={theme}
+        compact={compact}
+        initialRule={view.mode === "edit" ? view.rule : null}
+        initialTemplateId={view.mode === "new" ? view.templateId : undefined}
+        hostDefaultModel={data?.config.defaultProviderModel || hostDefaultModel}
+        aiPermissionMode={aiPermissionMode}
+        aiAllowedAccountIds={aiAllowedAccountIds}
+        syncIntervalMinutes={syncIntervalMinutes}
+        onEnableAutoSync={onEnableAutoSync}
+        allAccounts={accounts}
+        allowedAccounts={allowedAccounts}
+        modelOptions={modelOptions}
+        modesByProvider={modesByProvider}
+        workspaces={workspacesQuery.data ?? []}
+        agents={agentsQuery.data ?? []}
+        saving={saveRuleMutation.isPending}
+        actionLabel={actionLabel}
+        templateTitle={templateTitle}
+        onCancel={() => onViewChange({ kind: "workbench" })}
+        onSave={(input) => saveRuleMutation.mutate(input)}
+      />
+    );
+  }
+
+  return (
+    <View style={styles.stackGap}>
+      {/* Segmented Tabs: Rules / Run History */}
+      <View
+        style={[
+          styles.tabBar,
+          { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+        ]}
+      >
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => setActiveTab("rules")}
+          style={[
+            styles.tabBtn,
+            activeTab === "rules" && {
+              backgroundColor: theme.colors.surface0,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Icon
+            name="Zap"
+            size={13}
+            color={activeTab === "rules" ? theme.colors.accent : theme.colors.foregroundMuted}
+          />
+          <Text
+            style={{
+              fontSize: fontSizeSm,
+              fontWeight: activeTab === "rules" ? "600" : "500",
+              color:
+                activeTab === "rules" ? theme.colors.foreground : theme.colors.foregroundMuted,
+            }}
+          >
+            {t("triggers.rulesTitle")} ({rules.length})
+          </Text>
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => setActiveTab("runs")}
+          style={[
+            styles.tabBtn,
+            activeTab === "runs" && {
+              backgroundColor: theme.colors.surface0,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Icon
+            name="History"
+            size={13}
+            color={activeTab === "runs" ? theme.colors.accent : theme.colors.foregroundMuted}
+          />
+          <Text
+            style={{
+              fontSize: fontSizeSm,
+              fontWeight: activeTab === "runs" ? "600" : "500",
+              color:
+                activeTab === "runs" ? theme.colors.foreground : theme.colors.foregroundMuted,
+            }}
+          >
+            {t("triggers.runsTitle")} ({runs.length})
+          </Text>
+          {data && (data.activeCount > 0 || data.queuedCount > 0) ? (
+            <View style={[styles.statusDot, { backgroundColor: theme.colors.accent }]} />
+          ) : null}
+        </Pressable>
+      </View>
+
+      {activeTab === "rules" ? (
+        <SettingsCard>
+          {syncIntervalMinutes <= 0 &&
+          rules.some((r) => r.enabled && r.event === "on_receive") ? (
+            <View
+              style={[
+                styles.warningBanner,
+                {
+                  marginHorizontal: 14,
+                  marginTop: 12,
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.statusWarning,
+                  flexDirection: "column",
+                  alignItems: "flex-start",
+                  gap: 8,
+                },
+              ]}
+            >
+              <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+                <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+                <Text
+                  style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}
+                >
+                  {t("triggers.manualSyncWarning")}
+                </Text>
+              </View>
+              {onEnableAutoSync ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={enablingAutoSync}
+                  onPress={() => {
+                    if (enablingAutoSync) return;
+                    setEnablingAutoSync(true);
+                    void Promise.resolve()
+                      .then(() => onEnableAutoSync())
+                      .catch((err) => {
+                        toast.error(err instanceof Error ? err.message : t("settings.saveError"));
+                      })
+                      .finally(() => {
+                        setEnablingAutoSync(false);
+                      });
+                  }}
+                  style={[
+                    styles.miniBtn,
+                    {
+                      backgroundColor: theme.colors.accent,
+                      borderColor: theme.colors.accent,
+                      opacity: enablingAutoSync ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Icon name="RefreshCw" size={12} color={theme.colors.accentForeground} />
+                  <Text
+                    style={{
+                      color: theme.colors.accentForeground,
+                      fontSize: 11,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t("triggers.enableAutoSyncAction")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+
+          <View style={styles.cardHeader}>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: fontSizeBase,
+                  fontWeight: "600",
+                }}
+              >
+                {t("triggers.rulesTitle")}
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("triggers.conventionsHint")}
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => onViewChange({ kind: "editor", mode: "new" })}
+              style={[styles.primaryChipBtn, { backgroundColor: theme.colors.accent }]}
+            >
+              <Icon name="Plus" size={13} color={theme.colors.accentForeground} />
+              <Text
+                style={{
+                  color: theme.colors.accentForeground,
+                  fontSize: fontSizeSm,
+                  fontWeight: "600",
+                }}
+              >
+                {t("triggers.addRule")}
+              </Text>
+            </Pressable>
+          </View>
+
+          {rules.length === 0 ? (
+            <View style={styles.emptyWrap}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+                {t("triggers.rulesEmpty")}
+              </Text>
+              <View style={styles.chipWrap}>
+                {TRIGGER_RULE_TEMPLATES.filter((tpl) => tpl.id !== "custom").map((tpl) => (
+                  <Pressable
+                    key={tpl.id}
+                    accessibilityRole="button"
+                    onPress={() =>
+                      onViewChange({ kind: "editor", mode: "new", templateId: tpl.id })
+                    }
+                    style={[
+                      styles.templateChip,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+                    <Text
+                      style={{
+                        color: theme.colors.foreground,
+                        fontSize: fontSizeSm,
+                        fontWeight: "500",
+                      }}
+                    >
+                      {templateTitle(tpl.id)}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+          ) : (
+            <View style={styles.listWrap}>
+              {rules.map((rule, index) => {
+                const { cappedActions } = resolveEffectiveTriggerActions(
+                  rule.allowedActions,
+                  aiPermissionMode,
+                );
+                const hasExcludedAccounts = rule.filter.accountIds.some((id) =>
+                  aiAllowedAccountIds.length > 0
+                    ? !allowedAccountIdSet.has(id)
+                    : !allAccountIdSet.has(id),
+                );
+                const confirmingDelete = confirmDeleteRuleId === rule.id;
+                return (
+                  <View
+                    key={rule.id}
+                    style={[
+                      styles.ruleCard,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                        opacity: rule.enabled ? 1 : 0.72,
+                      },
+                    ]}
+                  >
+                    <View style={styles.ruleTopRow}>
+                      <View style={{ flex: 1, gap: 4 }}>
+                        <View style={styles.titleLine}>
+                          <Text
+                            style={{
+                              color: theme.colors.foregroundMuted,
+                              fontSize: fontSizeSm,
+                              fontWeight: "600",
+                            }}
+                          >
+                            #{index + 1}
+                          </Text>
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              flex: 1,
+                              color: theme.colors.foreground,
+                              fontSize: fontSizeBase,
+                              fontWeight: "600",
+                            }}
+                          >
+                            {rule.name}
+                          </Text>
+                        </View>
+
+                        <View style={styles.badgeWrap}>
+                          <View
+                            style={[
+                              styles.badge,
+                              {
+                                backgroundColor: theme.colors.surface1,
+                                borderColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                              {eventLabel(rule.event)}
+                            </Text>
+                          </View>
+                          {rule.executionMode === "full_agent" &&
+                          rule.sessionMode !== "existing_agent" ? (
+                            <View
+                              style={[
+                                styles.badge,
+                                {
+                                  backgroundColor: theme.colors.surface1,
+                                  borderColor: theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                                {t("triggers.modeFullAgent")}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {rule.sessionMode !== "fresh" ? (
+                            <View
+                              style={[
+                                styles.badge,
+                                {
+                                  backgroundColor: theme.colors.surface1,
+                                  borderColor: theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                                {sessionLabel(rule.sessionMode)}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {rule.stopOnMatch ? (
+                            <View
+                              style={[
+                                styles.badge,
+                                {
+                                  backgroundColor: theme.colors.surface1,
+                                  borderColor: theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                                {t("triggers.tagStopOnMatch")}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {rule.allowCascade ? (
+                            <View
+                              style={[
+                                styles.badge,
+                                {
+                                  backgroundColor: theme.colors.surface1,
+                                  borderColor: theme.colors.border,
+                                },
+                              ]}
+                            >
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                                {t("triggers.tagCascade")}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {rule.sessionMode === "reuse_own" && rule.reuseAgentId ? (
+                            <View
+                              style={[
+                                styles.badge,
+                                {
+                                  backgroundColor: theme.colors.surface1,
+                                  borderColor: theme.colors.statusSuccess,
+                                },
+                              ]}
+                            >
+                              <Text style={{ color: theme.colors.statusSuccess, fontSize: 11 }}>
+                                {t("triggers.tagActiveSession")}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {cappedActions.length > 0 ? (
+                            <View
+                              style={[
+                                styles.badge,
+                                {
+                                  backgroundColor: theme.colors.surface1,
+                                  borderColor: theme.colors.statusWarning,
+                                },
+                              ]}
+                            >
+                              <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+                                {t("triggers.tagPermissionCapped")}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {hasExcludedAccounts ? (
+                            <View
+                              style={[
+                                styles.badge,
+                                {
+                                  backgroundColor: theme.colors.surface1,
+                                  borderColor: theme.colors.statusWarning,
+                                },
+                              ]}
+                            >
+                              <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+                                {t("triggers.tagExcludedAccounts")}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+
+                        <Text
+                          numberOfLines={2}
+                          style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}
+                        >
+                          {rule.prompt}
+                        </Text>
+                      </View>
+                    </View>
+
+                    <View style={styles.ruleActionsRow}>
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={toggleRuleMutation.isPending}
+                        onPress={() => toggleRuleMutation.mutate(rule)}
+                        style={[
+                          styles.miniBtn,
+                          {
+                            backgroundColor: rule.enabled
+                              ? theme.colors.accent
+                              : theme.colors.surface1,
+                            borderColor: rule.enabled ? theme.colors.accent : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: rule.enabled
+                              ? theme.colors.accentForeground
+                              : theme.colors.foreground,
+                            fontSize: 11,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {rule.enabled ? t("triggers.ruleEnabledLabel") : t("privacy.statusOff")}
+                        </Text>
+                      </Pressable>
+
+                      {rules.length > 1 ? (
+                        <>
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={index === 0 || reorderMutation.isPending}
+                            onPress={() => handleMoveRule(index, -1)}
+                            style={[
+                              styles.miniBtn,
+                              {
+                                backgroundColor: theme.colors.surface1,
+                                borderColor: theme.colors.border,
+                                opacity: index === 0 ? 0.4 : 1,
+                              },
+                            ]}
+                          >
+                            <Icon name="ArrowUp" size={12} color={theme.colors.foreground} />
+                          </Pressable>
+
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={index === rules.length - 1 || reorderMutation.isPending}
+                            onPress={() => handleMoveRule(index, 1)}
+                            style={[
+                              styles.miniBtn,
+                              {
+                                backgroundColor: theme.colors.surface1,
+                                borderColor: theme.colors.border,
+                                opacity: index === rules.length - 1 ? 0.4 : 1,
+                              },
+                            ]}
+                          >
+                            <Icon name="ArrowDown" size={12} color={theme.colors.foreground} />
+                          </Pressable>
+                        </>
+                      ) : null}
+
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => onViewChange({ kind: "editor", mode: "edit", rule })}
+                        style={[
+                          styles.miniBtn,
+                          {
+                            backgroundColor: theme.colors.surface1,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Icon name="Pencil" size={12} color={theme.colors.foreground} />
+                        <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                          {t("triggers.editRule")}
+                        </Text>
+                      </Pressable>
+
+                      {rule.sessionMode === "reuse_own" && rule.reuseAgentId ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={resetSessionMutation.isPending}
+                          onPress={() => resetSessionMutation.mutate(rule.id)}
+                          style={[
+                            styles.miniBtn,
+                            {
+                              backgroundColor: theme.colors.surface1,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Icon name="RotateCcw" size={12} color={theme.colors.foreground} />
+                          <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                            {t("triggers.resetSession")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={deleteRuleMutation.isPending}
+                        onPress={() => {
+                          if (confirmingDelete) {
+                            deleteRuleMutation.mutate(rule.id);
+                          } else {
+                            setConfirmDeleteRuleId(rule.id);
+                          }
+                        }}
+                        style={[
+                          styles.miniBtn,
+                          {
+                            backgroundColor: confirmingDelete
+                              ? theme.colors.statusDanger
+                              : theme.colors.surface1,
+                            borderColor: confirmingDelete
+                              ? theme.colors.statusDanger
+                              : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Icon
+                          name="Trash2"
+                          size={12}
+                          color={
+                            confirmingDelete
+                              ? theme.colors.accentForeground
+                              : theme.colors.statusDanger
+                          }
+                        />
+                        <Text
+                          style={{
+                            color: confirmingDelete
+                              ? theme.colors.accentForeground
+                              : theme.colors.statusDanger,
+                            fontSize: 11,
+                          }}
+                        >
+                          {confirmingDelete ? t("triggers.deleteRuleConfirm") : t("app.delete")}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                );
+              })}
+            </View>
+          )}
+        </SettingsCard>
+      ) : (
+        <SettingsCard>
+          <View style={styles.cardHeader}>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: fontSizeBase,
+                  fontWeight: "600",
+                }}
+              >
+                {t("triggers.runsTitle")} ({runs.length})
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {data && (data.activeCount > 0 || data.queuedCount > 0)
+                  ? t("triggers.runsActiveBadge", {
+                      active: data.activeCount,
+                      queued: data.queuedCount,
+                    })
+                  : t("triggers.runsSubtitle")}
+              </Text>
+            </View>
+            <View style={styles.headerBtnGroup}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={triggersQuery.isFetching}
+                onPress={() => void triggersQuery.refetch()}
+                style={[
+                  styles.miniBtn,
+                  {
+                    backgroundColor: theme.colors.surface0,
+                    borderColor: theme.colors.border,
+                    opacity: triggersQuery.isFetching ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                  {t("triggers.runsRefresh")}
+                </Text>
+              </Pressable>
+              {runs.length > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={clearRunsMutation.isPending}
+                  onPress={() => {
+                    if (confirmClearRuns) {
+                      clearRunsMutation.mutate();
+                    } else {
+                      setConfirmClearRuns(true);
+                    }
+                  }}
+                  style={[
+                    styles.miniBtn,
+                    {
+                      backgroundColor: confirmClearRuns
+                        ? theme.colors.statusDanger
+                        : theme.colors.surface0,
+                      borderColor: confirmClearRuns
+                        ? theme.colors.statusDanger
+                        : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: confirmClearRuns
+                        ? theme.colors.accentForeground
+                        : theme.colors.statusDanger,
+                      fontSize: 11,
+                    }}
+                  >
+                    {confirmClearRuns ? t("triggers.runsClearConfirm") : t("triggers.runsClear")}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          </View>
+
+          {runs.length === 0 ? (
+            <Text
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: fontSizeSm,
+                paddingHorizontal: 14,
+                paddingBottom: 14,
+              }}
+            >
+              {t("triggers.runsEmpty")}
+            </Text>
+          ) : (
+            <View style={styles.listWrap}>
+              {runs.slice(0, visibleRunCount).map((run: TriggerRunRecord) => {
+                const st = statusMeta(run.status);
+                const canOpenChat = Boolean(
+                  run.agentId && (Boolean(AgentChat) || navigation?.openAgent),
+                );
+                return (
+                  <View
+                    key={run.id}
+                    style={[
+                      styles.runCard,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <View style={styles.runTopLine}>
+                      <View style={[styles.statusDot, { backgroundColor: st.color }]} />
+                      <Text style={{ color: st.color, fontSize: 11, fontWeight: "600" }}>
+                        {st.label}
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          flex: 1,
+                          color: theme.colors.foreground,
+                          fontSize: fontSizeSm,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {run.ruleName}
+                      </Text>
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                        {formatRunTime(run.startedAt)}
+                        {run.durationMs !== undefined ? ` · ${formatDuration(run.durationMs)}` : ""}
+                      </Text>
+                    </View>
+
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: theme.colors.foreground, fontSize: fontSizeSm }}
+                    >
+                      {run.messageSubject}
+                    </Text>
+
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                    >
+                      {run.messageFrom} · {eventLabel(run.event)}
+                      {run.eventDetail ? ` (${run.eventDetail})` : ""}
+                    </Text>
+
+                    {run.actions.length > 0 ? (
+                      <Text
+                        numberOfLines={2}
+                        style={{ color: theme.colors.statusSuccess, fontSize: 11 }}
+                      >
+                        {run.actions.map((a) => a.summary).join(" · ")}
+                      </Text>
+                    ) : run.status === "completed" ? (
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                        {run.responseSummary || t("triggers.runNoActions")}
+                      </Text>
+                    ) : null}
+
+                    {run.error ? (
+                      <Text
+                        numberOfLines={2}
+                        style={{ color: theme.colors.statusDanger, fontSize: 11 }}
+                      >
+                        {run.error}
+                      </Text>
+                    ) : null}
+
+                    <View style={styles.runActionsRow}>
+                      {canOpenChat && run.agentId ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => handleInspectRunAgent(run)}
+                          style={[
+                            styles.miniBtn,
+                            {
+                              backgroundColor: theme.colors.surface1,
+                              borderColor: theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Icon name="MessageSquare" size={12} color={theme.colors.foreground} />
+                          <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                            {t("triggers.runViewChat")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      <Pressable
+                        accessibilityRole="button"
+                        disabled={retryRunMutation.isPending}
+                        onPress={() => retryRunMutation.mutate(run.id)}
+                        style={[
+                          styles.miniBtn,
+                          {
+                            backgroundColor: theme.colors.surface1,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Icon name="RotateCw" size={12} color={theme.colors.foreground} />
+                        <Text style={{ color: theme.colors.foreground, fontSize: 11 }}>
+                          {t("triggers.runRetry")}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                );
+              })}
+
+              {runs.length > visibleRunCount ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setVisibleRunCount((c) => c + 20)}
+                  style={[
+                    styles.showMoreBtn,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm }}>
+                    {t("triggers.runsShowMore", { remaining: runs.length - visibleRunCount })}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          )}
+        </SettingsCard>
+      )}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Inline Agent Chat Viewer (Single-Modal View, No Nested ScrollView)
+// ---------------------------------------------------------------------------
+
+interface AutomationRunChatViewProps {
+  theme: PluginHostProps["theme"];
+  run: TriggerRunRecord;
+  likelyArchived: boolean;
+  navigation?: PluginHostNavigationActions;
+  onBack: () => void;
+  onOpenInPaseo: (agentId: string) => void;
+}
+
+function AutomationRunChatView({
+  theme,
+  run,
+  likelyArchived,
+  navigation,
+  onBack,
+  onOpenInPaseo,
+}: AutomationRunChatViewProps) {
+  const { t } = useEmailTranslation();
+  const paseo = usePaseo();
+  const agentId = run.agentId!;
+  const fontSizeSm = theme.fontSize?.sm ?? 12;
+
+  const agentDetailQuery = useQuery({
+    queryKey: ["email", "triggers", "agent-detail", agentId],
+    queryFn: async () => {
+      try {
+        return await paseo.agents.ref(agentId).refresh();
+      } catch {
+        return null;
+      }
+    },
+    staleTime: 10_000,
+  });
+
+  const isArchived = agentDetailQuery.data?.agent
+    ? Boolean(agentDetailQuery.data.agent.archivedAt)
+    : likelyArchived;
+
+  return (
+    <View style={styles.chatViewRoot}>
+      <View style={styles.chatHeaderActions}>
+        <Pressable
+          accessibilityRole="button"
+          onPress={onBack}
+          style={[
+            styles.miniBtn,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Icon name="ArrowLeft" size={12} color={theme.colors.foreground} />
+          <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm }}>
+            {t("app.back")}
+          </Text>
+        </Pressable>
+
+        <Text
+          numberOfLines={1}
+          style={{
+            flex: 1,
+            color: theme.colors.foregroundMuted,
+            fontSize: fontSizeSm,
+            textAlign: "center",
+          }}
+        >
+          {run.ruleName}
+        </Text>
+
+        {navigation?.openAgent ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => onOpenInPaseo(agentId)}
+            style={[
+              styles.miniBtn,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            <Icon name="ExternalLink" size={12} color={theme.colors.foreground} />
+            <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm }}>
+              {t("triggers.runOpenInPaseo")}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {isArchived ? (
+        <View
+          style={[
+            styles.infoBanner,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Icon name="Archive" size={13} color={theme.colors.foregroundMuted} />
+          <Text style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+            {t("triggers.runChatArchivedHint")}
+          </Text>
+        </View>
+      ) : null}
+
+      {Boolean(AgentChat) ? (
+        <View
+          style={[
+            styles.chatFrameWrap,
+            { borderColor: theme.colors.border, backgroundColor: theme.colors.surface0 },
+          ]}
+        >
+          <AgentChat
+            agentId={agentId}
+            composer={isArchived ? false : { controls: "none" }}
+          />
+        </View>
+      ) : (
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+          {t("triggers.runChatUnavailable")}
+        </Text>
+      )}
+    </View>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Simplified Template-First Rule Editor View (Inline in Single Modal)
+// ---------------------------------------------------------------------------
+
+interface AutomationRuleEditorViewProps {
+  theme: PluginHostProps["theme"];
+  compact: boolean;
+  initialRule: TriggerRule | null;
+  initialTemplateId?: TriggerTemplateId;
+  hostDefaultModel: string;
+  aiPermissionMode: AiPermissionMode;
+  aiAllowedAccountIds: readonly string[];
+  syncIntervalMinutes: number;
+  onEnableAutoSync?: () => Promise<void> | void;
+  allAccounts: readonly AccountPublic[];
+  allowedAccounts: readonly AccountPublic[];
+  modelOptions: readonly ProviderModelOption[];
+  modesByProvider: ReadonlyMap<string, ProviderModeOption[]>;
+  workspaces: ReadonlyArray<{ id: string; name?: string | null; workspaceDirectory?: string | null }>;
+  agents: ReadonlyArray<{
+    agent: { id: string; title?: string | null; cwd?: string | null; status?: string };
+  }>;
+  saving: boolean;
+  actionLabel: (action: TriggerAction) => string;
+  templateTitle: (id: TriggerTemplateId) => string;
+  onCancel: () => void;
+  onSave: (input: TriggerRuleInput) => void;
+}
+
+function AutomationRuleEditorView({
+  theme,
+  initialRule,
+  initialTemplateId,
+  hostDefaultModel,
+  aiPermissionMode,
+  aiAllowedAccountIds,
+  syncIntervalMinutes,
+  onEnableAutoSync,
+  allAccounts,
+  allowedAccounts,
+  modelOptions,
+  modesByProvider,
+  workspaces,
+  agents,
+  saving,
+  actionLabel,
+  templateTitle,
+  onCancel,
+  onSave,
+}: AutomationRuleEditorViewProps) {
+  const { t } = useEmailTranslation();
+  const toast = useToast();
+  const fontSizeSm = theme.fontSize?.sm ?? 12;
+  const fontSizeBase = theme.fontSize?.base ?? 14;
+
+  const templatePrompt = (id: TriggerTemplateId): string => {
+    switch (id) {
+      case "spam_triage":
+        return t("triggers.tplSpamTriagePrompt");
+      case "important_alert":
+        return t("triggers.tplImportantAlertPrompt");
+      case "draft_reply":
+        return t("triggers.tplDraftReplyPrompt");
+      case "custom":
+        return "";
+    }
+  };
+
+  const resolveTemplateSeed = (id?: TriggerTemplateId) => {
+    if (!id || id === "custom") {
+      return {
+        name: "",
+        event: "on_receive" as TriggerEventType,
+        prompt: "",
+        allowedActions: defaultActionsForAiMode(aiPermissionMode),
+        notifyPolicy: "on_error" as TriggerNotifyPolicy,
+      };
+    }
+    const tpl = TRIGGER_RULE_TEMPLATES.find((item) => item.id === id);
+    const { effectiveActions } = resolveEffectiveTriggerActions(
+      tpl ? tpl.allowedActions : defaultActionsForAiMode(aiPermissionMode),
+      aiPermissionMode,
+    );
+    return {
+      name: templateTitle(id),
+      event: tpl?.event ?? ("on_receive" as TriggerEventType),
+      prompt: templatePrompt(id),
+      allowedActions: effectiveActions,
+      notifyPolicy: tpl?.notifyPolicy ?? ("on_error" as TriggerNotifyPolicy),
+    };
+  };
+
+  const seed = initialRule ? null : resolveTemplateSeed(initialTemplateId);
+
+  const [selectedTemplate, setSelectedTemplate] = useState<TriggerTemplateId>(
+    initialTemplateId ?? "custom",
+  );
+  const [name, setName] = useState(initialRule?.name ?? seed?.name ?? "");
+  const [event, setEvent] = useState<TriggerEventType>(
+    initialRule?.event ?? seed?.event ?? "on_receive",
+  );
+  const [prompt, setPrompt] = useState(initialRule?.prompt ?? seed?.prompt ?? "");
+
+  // Optional pre-filters
+  const [accountIds, setAccountIds] = useState<string[]>(initialRule?.filter.accountIds ?? []);
+  const [folder, setFolder] = useState<StoredFolder | "">(initialRule?.filter.folder ?? "");
+  const [targetMailbox, setTargetMailbox] = useState(initialRule?.filter.targetMailbox ?? "");
+  const [flagChange, setFlagChange] = useState<TriggerFlagChange>(
+    initialRule?.filter.flagChange ?? "any",
+  );
+  const [fromContains, setFromContains] = useState(initialRule?.filter.fromContains ?? "");
+  const [subjectContains, setSubjectContains] = useState(
+    initialRule?.filter.subjectContains ?? "",
+  );
+
+  // Advanced options (all backed by sensible CoC defaults)
+  const [executionMode, setExecutionMode] = useState<TriggerExecutionMode>(
+    initialRule?.executionMode ?? "safe_triage",
+  );
+  const [allowedActions, setAllowedActions] = useState<TriggerAction[]>(
+    initialRule?.allowedActions ?? seed?.allowedActions ?? defaultActionsForAiMode(aiPermissionMode),
+  );
+  const [sessionMode, setSessionMode] = useState<TriggerSessionMode>(
+    initialRule?.sessionMode ?? "fresh",
+  );
+  const [autoArchive, setAutoArchive] = useState(initialRule?.autoArchive ?? true);
+  const [targetAgentId, setTargetAgentId] = useState(initialRule?.targetAgentId ?? "");
+  const [providerModel, setProviderModel] = useState(initialRule?.providerModel ?? "");
+  const [customModelMode, setCustomModelMode] = useState(
+    Boolean(
+      initialRule?.providerModel &&
+        (modelOptions.length === 0 ||
+          !modelOptions.some((m) => m.value === initialRule.providerModel)),
+    ),
+  );
+  const [workspaceId, setWorkspaceId] = useState(initialRule?.workspaceId ?? "");
+  const [agentModeId, setAgentModeId] = useState(initialRule?.agentModeId ?? "");
+  const [stopOnMatch, setStopOnMatch] = useState(initialRule?.stopOnMatch ?? false);
+  const [allowCascade, setAllowCascade] = useState(initialRule?.allowCascade ?? false);
+  const [includeRemoteSync, setIncludeRemoteSync] = useState(
+    initialRule?.includeRemoteSync ?? false,
+  );
+  const [notifyPolicy, setNotifyPolicy] = useState<TriggerNotifyPolicy>(
+    initialRule?.notifyPolicy ?? seed?.notifyPolicy ?? "on_error",
+  );
+
+  const hasInitialFilters = Boolean(
+    initialRule &&
+      (initialRule.filter.accountIds.length > 0 ||
+        initialRule.filter.folder ||
+        (initialRule.event === "on_flag_change" &&
+          initialRule.filter.flagChange &&
+          initialRule.filter.flagChange !== "any") ||
+        initialRule.filter.fromContains ||
+        initialRule.filter.subjectContains),
+  );
+  const hasInitialAdvanced = Boolean(
+    initialRule &&
+      (initialRule.executionMode !== "safe_triage" ||
+        initialRule.sessionMode !== "fresh" ||
+        !initialRule.autoArchive ||
+        Boolean(initialRule.providerModel) ||
+        initialRule.stopOnMatch ||
+        initialRule.allowCascade ||
+        initialRule.includeRemoteSync),
+  );
+
+  const [showFilters, setShowFilters] = useState(hasInitialFilters);
+  const [showAdvanced, setShowAdvanced] = useState(hasInitialAdvanced);
+  const [errorText, setErrorText] = useState<string | null>(null);
+  const [enablingAutoSync, setEnablingAutoSync] = useState(false);
+
+  const applyTemplate = (id: TriggerTemplateId) => {
+    setSelectedTemplate(id);
+    setErrorText(null);
+    const next = resolveTemplateSeed(id);
+    setName(next.name);
+    setEvent(next.event);
+    setPrompt(next.prompt);
+    setAllowedActions(next.allowedActions);
+    setNotifyPolicy(next.notifyPolicy);
+  };
+
+  const customMailboxes = useMemo(() => {
+    const map = new Map<string, string>();
+    const scopedAccounts =
+      accountIds.length > 0
+        ? allowedAccounts.filter((a) => accountIds.includes(a.id))
+        : allowedAccounts;
+    for (const acc of scopedAccounts) {
+      for (const mb of acc.subscribedMailboxes ?? []) {
+        if (!map.has(mb.path)) {
+          map.set(mb.path, mb.name || mb.path);
+        }
+      }
+    }
+    return Array.from(map.entries()).map(([path, label]) => ({ path, label }));
+  }, [allowedAccounts, accountIds]);
+
+  const effectiveProvider = useMemo(() => {
+    const pm = providerModel.trim() || hostDefaultModel.trim();
+    const slash = pm.indexOf("/");
+    return slash > 0 ? pm.slice(0, slash) : "";
+  }, [providerModel, hostDefaultModel]);
+
+  const availableAgentModes = useMemo(() => {
+    return effectiveProvider ? modesByProvider.get(effectiveProvider) ?? [] : [];
+  }, [effectiveProvider, modesByProvider]);
+
+  const allowedAccountIdSet = useMemo(
+    () => new Set(allowedAccounts.map((a) => a.id)),
+    [allowedAccounts],
+  );
+  const allAccountsById = useMemo(
+    () => new Map(allAccounts.map((a) => [a.id, a])),
+    [allAccounts],
+  );
+  const excludedSelectedAccountIds = useMemo(
+    () =>
+      accountIds.filter((id) =>
+        aiAllowedAccountIds.length > 0
+          ? !allowedAccountIdSet.has(id)
+          : !allAccountsById.has(id),
+      ),
+    [accountIds, aiAllowedAccountIds, allowedAccountIdSet, allAccountsById],
+  );
+  const excludedSelectedAccountSet = useMemo(
+    () => new Set(excludedSelectedAccountIds),
+    [excludedSelectedAccountIds],
+  );
+
+  const formatAccountIdLabel = (id: string): string => {
+    const acc = allAccountsById.get(id);
+    if (!acc) return id;
+    const displayName = formatAccountDisplayLabel(acc);
+    const emailLabel = formatAccountEmailLabel(acc.email);
+    return displayName.toLowerCase() === emailLabel.toLowerCase()
+      ? emailLabel
+      : `${displayName} (${emailLabel})`;
+  };
+
+  const removeExcludedAccounts = () => {
+    setAccountIds((prev) => prev.filter((id) => !excludedSelectedAccountSet.has(id)));
+  };
+
+  const providerModelInvalid =
+    sessionMode !== "existing_agent" &&
+    providerModel.trim().length > 0 &&
+    !isValidProviderModel(providerModel);
+
+  const { cappedActions } = useMemo(
+    () => resolveEffectiveTriggerActions(allowedActions, aiPermissionMode),
+    [allowedActions, aiPermissionMode],
+  );
+
+  const toggleAction = (action: TriggerAction) => {
+    setAllowedActions((prev) =>
+      prev.includes(action) ? prev.filter((a) => a !== action) : [...prev, action],
+    );
+  };
+
+  const toggleAccount = (id: string) => {
+    setAccountIds((prev) => (prev.includes(id) ? prev.filter((a) => a !== id) : [...prev, id]));
+  };
+
+  const handleSubmit = () => {
+    if (!name.trim()) {
+      setErrorText(t("triggers.validationNameRequired"));
+      return;
+    }
+    if (!prompt.trim()) {
+      setErrorText(t("triggers.validationPromptRequired"));
+      return;
+    }
+    if (executionMode === "full_agent" && sessionMode !== "existing_agent" && !workspaceId.trim()) {
+      setShowAdvanced(true);
+      setErrorText(t("triggers.validationWorkspaceRequired"));
+      return;
+    }
+    if (sessionMode === "existing_agent" && !targetAgentId.trim()) {
+      setShowAdvanced(true);
+      setErrorText(t("triggers.validationTargetAgentRequired"));
+      return;
+    }
+    if (providerModelInvalid) {
+      setShowAdvanced(true);
+      setErrorText(t("triggers.validationProviderModelInvalid"));
+      return;
+    }
+    setErrorText(null);
+    const cleanedAccountIds = accountIds.filter((id) => !excludedSelectedAccountSet.has(id));
+    onSave({
+      ...(initialRule ? { id: initialRule.id } : {}),
+      name: name.trim(),
+      enabled: initialRule?.enabled ?? true,
+      event,
+      includeRemoteSync:
+        event === "on_move" || event === "on_flag_change" ? includeRemoteSync : false,
+      filter: {
+        accountIds: cleanedAccountIds,
+        ...(folder ? { folder } : {}),
+        ...(folder === "custom" && targetMailbox.trim()
+          ? { targetMailbox: targetMailbox.trim() }
+          : {}),
+        ...(event === "on_flag_change" ? { flagChange } : {}),
+        ...(fromContains.trim() ? { fromContains: fromContains.trim() } : {}),
+        ...(subjectContains.trim() ? { subjectContains: subjectContains.trim() } : {}),
+      },
+      prompt: prompt.trim(),
+      executionMode: sessionMode === "existing_agent" ? "safe_triage" : executionMode,
+      allowedActions,
+      sessionMode,
+      autoArchive,
+      ...(sessionMode === "existing_agent" ? { targetAgentId: targetAgentId.trim() } : {}),
+      ...(sessionMode !== "existing_agent" && providerModel.trim()
+        ? { providerModel: providerModel.trim() }
+        : {}),
+      ...(executionMode === "full_agent" && sessionMode !== "existing_agent" && workspaceId.trim()
+        ? { workspaceId: workspaceId.trim() }
+        : {}),
+      ...(executionMode === "full_agent" && sessionMode !== "existing_agent" && agentModeId.trim()
+        ? { agentModeId: agentModeId.trim() }
+        : {}),
+      stopOnMatch,
+      allowCascade,
+      notifyPolicy,
+      timeoutSeconds: initialRule?.timeoutSeconds ?? 180,
+    });
+  };
+
+  const folderSelectValue =
+    folder === "custom" && targetMailbox ? `custom:${targetMailbox}` : folder || "__any__";
+
+  const folderOptions = useMemo(() => {
+    const base = [
+      { label: t("triggers.filterAnyFolder"), value: "__any__" },
+      { label: t("folders.inbox"), value: "inbox" },
+      { label: t("folders.sent"), value: "sent" },
+      { label: t("folders.drafts"), value: "drafts" },
+      { label: t("folders.archive"), value: "archive" },
+      { label: t("folders.spam"), value: "spam" },
+      { label: t("folders.trash"), value: "trash" },
+    ];
+    for (const mb of customMailboxes) {
+      base.push({ label: mb.label, value: `custom:${mb.path}` });
+    }
+    return base;
+  }, [customMailboxes, t]);
+
+  const modelOverrideSelectValue = customModelMode
+    ? "__custom__"
+    : providerModel || "__default__";
+
+  const modelOverrideOptions = useMemo(() => {
+    const defaultLabel = hostDefaultModel
+      ? t("triggers.modelFollowPaseo", { model: hostDefaultModel })
+      : t("triggers.modelFollowPaseoAuto");
+    return [
+      { label: defaultLabel, value: "__default__" },
+      ...modelOptions.map((m) => ({ label: m.label, value: m.value })),
+      { label: t("triggers.defaultModelCustom"), value: "__custom__" },
+    ];
+  }, [hostDefaultModel, modelOptions, t]);
+
+  const globalModeLabel =
+    aiPermissionMode === "read_only"
+      ? t("settings.aiModeReadOnly")
+      : aiPermissionMode === "draft_only"
+        ? t("settings.aiModeDraftOnly")
+        : t("settings.aiModeFull");
+
+  const activeFilterCount =
+    (accountIds.length > 0 ? 1 : 0) +
+    (folder ? 1 : 0) +
+    (event === "on_flag_change" && flagChange !== "any" ? 1 : 0) +
+    (fromContains.trim() ? 1 : 0) +
+    (subjectContains.trim() ? 1 : 0);
+
+  return (
+    <View style={styles.stackGap}>
+      <View style={styles.editorTopBar}>
+        <Pressable
+          accessibilityRole="button"
+          disabled={saving}
+          onPress={onCancel}
+          style={[
+            styles.miniBtn,
+            {
+              backgroundColor: theme.colors.surface1,
+              borderColor: theme.colors.border,
+            },
+          ]}
+        >
+          <Icon name="ArrowLeft" size={12} color={theme.colors.foreground} />
+          <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm }}>
+            {t("app.back")}
+          </Text>
+        </Pressable>
+      </View>
+
+      {errorText ? (
+          <View
+            style={[
+              styles.warningBanner,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.statusDanger,
+              },
+            ]}
+          >
+            <Icon name="AlertCircle" size={14} color={theme.colors.statusDanger} />
+            <Text style={{ flex: 1, color: theme.colors.statusDanger, fontSize: fontSizeSm }}>
+              {errorText}
+            </Text>
+          </View>
+        ) : null}
+
+        {/* Quick-Start Templates (new rule only) */}
+        {!initialRule ? (
+          <View style={styles.templateSection}>
+            <Text style={{ fontSize: 11, fontWeight: "600", color: theme.colors.foregroundMuted }}>
+              {t("triggers.templatesLabel")}
+            </Text>
+            <View style={styles.chipWrap}>
+              {TRIGGER_RULE_TEMPLATES.map((tpl) => {
+                const active = selectedTemplate === tpl.id;
+                return (
+                  <Pressable
+                    key={tpl.id}
+                    accessibilityRole="button"
+                    onPress={() => applyTemplate(tpl.id)}
+                    style={[
+                      styles.selectChip,
+                      {
+                        backgroundColor: active ? theme.colors.accent : theme.colors.surface0,
+                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.colors.accentForeground : theme.colors.foreground,
+                        fontSize: fontSizeSm,
+                        fontWeight: active ? "600" : "400",
+                      }}
+                    >
+                      {templateTitle(tpl.id)}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
+
+        {/* Primary Fields (Always Visible: Name, Event, Prompt) */}
+        <SettingsCard>
+          <SettingsRow label={t("triggers.ruleNameLabel")}>
+            <TextInput
+              value={name}
+              onChangeText={(text) => {
+                setName(text);
+                if (errorText) setErrorText(null);
+              }}
+              placeholder={t("triggers.ruleNamePlaceholder")}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={[
+                styles.textInput,
+                {
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  fontSize: fontSizeBase,
+                },
+              ]}
+            />
+          </SettingsRow>
+
+          <SettingsSelect<TriggerEventType>
+            label={t("triggers.eventLabel")}
+            value={event}
+            options={[
+              { label: t("triggers.eventReceive"), value: "on_receive" },
+              { label: t("triggers.eventSent"), value: "on_sent" },
+              { label: t("triggers.eventMove"), value: "on_move" },
+              { label: t("triggers.eventFlagChange"), value: "on_flag_change" },
+            ]}
+            onValueChange={(next) => {
+              if (
+                next === "on_receive" ||
+                next === "on_sent" ||
+                next === "on_move" ||
+                next === "on_flag_change"
+              ) {
+                setEvent(next);
+              }
+            }}
+          />
+
+          <SettingsRow
+            label={t("triggers.promptLabel")}
+            hint={t("triggers.promptHint", { vars: TEMPLATE_VARS_TEXT })}
+          >
+            <TextInput
+              value={prompt}
+              onChangeText={(text) => {
+                setPrompt(text);
+                if (errorText) setErrorText(null);
+              }}
+              multiline
+              numberOfLines={4}
+              placeholder={t("triggers.promptPlaceholder")}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={[
+                styles.promptInput,
+                {
+                  color: theme.colors.foreground,
+                  backgroundColor: theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  fontSize: fontSizeSm,
+                },
+              ]}
+            />
+          </SettingsRow>
+        </SettingsCard>
+
+        {/* Contextual Warnings (surfaced even while Advanced Options remain collapsed) */}
+        {event === "on_receive" && syncIntervalMinutes <= 0 ? (
+          <View
+            style={[
+              styles.warningBanner,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.statusWarning,
+                flexDirection: "column",
+                alignItems: "flex-start",
+                gap: 8,
+              },
+            ]}
+          >
+            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+              <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+              <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}>
+                {t("triggers.manualSyncWarning")}
+              </Text>
+            </View>
+            {onEnableAutoSync ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={enablingAutoSync}
+                onPress={() => {
+                  if (enablingAutoSync) return;
+                  setEnablingAutoSync(true);
+                  void Promise.resolve()
+                    .then(() => onEnableAutoSync())
+                    .catch((err) => {
+                      toast.error(err instanceof Error ? err.message : t("settings.saveError"));
+                    })
+                    .finally(() => {
+                      setEnablingAutoSync(false);
+                    });
+                }}
+                style={[
+                  styles.miniBtn,
+                  {
+                    backgroundColor: theme.colors.accent,
+                    borderColor: theme.colors.accent,
+                    opacity: enablingAutoSync ? 0.5 : 1,
+                  },
+                ]}
+              >
+                <Icon name="RefreshCw" size={12} color={theme.colors.accentForeground} />
+                <Text
+                  style={{
+                    color: theme.colors.accentForeground,
+                    fontSize: 11,
+                    fontWeight: "600",
+                  }}
+                >
+                  {t("triggers.enableAutoSyncAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
+        {excludedSelectedAccountIds.length > 0 ? (
+          <View
+            style={[
+              styles.warningBanner,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.statusWarning,
+                flexDirection: "column",
+                alignItems: "flex-start",
+                gap: 8,
+              },
+            ]}
+          >
+            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+              <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+              <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}>
+                {t("triggers.filterExcludedAccountsWarning", {
+                  accounts: excludedSelectedAccountIds.map(formatAccountIdLabel).join(", "),
+                })}
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              onPress={removeExcludedAccounts}
+              style={[
+                styles.miniBtn,
+                {
+                  backgroundColor: theme.colors.surface1,
+                  borderColor: theme.colors.statusWarning,
+                },
+              ]}
+            >
+              <Icon name="X" size={12} color={theme.colors.statusWarning} />
+              <Text
+                style={{
+                  color: theme.colors.statusWarning,
+                  fontSize: 11,
+                  fontWeight: "600",
+                }}
+              >
+                {t("triggers.filterRemoveExcludedAccounts")}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {!showAdvanced && cappedActions.length > 0 ? (
+          <View
+            style={[
+              styles.warningBanner,
+              {
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.statusWarning,
+              },
+            ]}
+          >
+            <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+            <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}>
+              {t("triggers.permissionCeilingWarning", {
+                mode: globalModeLabel,
+                actions: cappedActions.map(actionLabel).join(", "),
+              })}
+            </Text>
+          </View>
+        ) : null}
+
+        {/* Collapsible Optional Pre-filters */}
+        <SettingsCard>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setShowFilters((v) => !v)}
+            style={styles.collapseHeader}
+          >
+            <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Icon
+                name={showFilters ? "ChevronDown" : "ChevronRight"}
+                size={14}
+                color={theme.colors.foregroundMuted}
+              />
+              <Text
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: fontSizeSm + 1,
+                  fontWeight: "600",
+                }}
+              >
+                {t("triggers.filtersTitle")}
+              </Text>
+              {activeFilterCount > 0 ? (
+                <View
+                  style={[
+                    styles.badge,
+                    { backgroundColor: theme.colors.surface0, borderColor: theme.colors.accent },
+                  ]}
+                >
+                  <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "600" }}>
+                    {activeFilterCount}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {t("triggers.optionalLabel")}
+            </Text>
+          </Pressable>
+
+          {showFilters ? (
+            <>
+              {allowedAccounts.length > 1 || excludedSelectedAccountIds.length > 0 ? (
+                <SettingsRow
+                  label={t("triggers.filterAccountsLabel")}
+                  hint={t("triggers.filterAccountsHint")}
+                >
+                  <View style={styles.chipWrap}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => setAccountIds([])}
+                      style={[
+                        styles.selectChip,
+                        {
+                          backgroundColor:
+                            accountIds.length === 0 ? theme.colors.accent : theme.colors.surface0,
+                          borderColor:
+                            accountIds.length === 0 ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={{
+                          color:
+                            accountIds.length === 0
+                              ? theme.colors.accentForeground
+                              : theme.colors.foreground,
+                          fontSize: fontSizeSm,
+                          fontWeight: accountIds.length === 0 ? "600" : "400",
+                        }}
+                      >
+                        {t("triggers.filterAllAllowedAccounts")}
+                      </Text>
+                    </Pressable>
+                    {allowedAccounts.map((acc) => {
+                      const selected = accountIds.includes(acc.id);
+                      const displayName = formatAccountDisplayLabel(acc);
+                      const emailLabel = formatAccountEmailLabel(acc.email);
+                      const chipLabel =
+                        displayName.toLowerCase() === emailLabel.toLowerCase()
+                          ? emailLabel
+                          : `${displayName} (${emailLabel})`;
+                      return (
+                        <Pressable
+                          key={acc.id}
+                          accessibilityRole="button"
+                          onPress={() => toggleAccount(acc.id)}
+                          style={[
+                            styles.selectChip,
+                            {
+                              backgroundColor: selected
+                                ? theme.colors.accent
+                                : theme.colors.surface0,
+                              borderColor: selected ? theme.colors.accent : theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: selected
+                                ? theme.colors.accentForeground
+                                : theme.colors.foreground,
+                              fontSize: fontSizeSm,
+                              maxWidth: 200,
+                            }}
+                          >
+                            {chipLabel}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                    {excludedSelectedAccountIds.map((id) => (
+                      <Pressable
+                        key={`excluded-${id}`}
+                        accessibilityRole="button"
+                        onPress={() => toggleAccount(id)}
+                        style={[
+                          styles.selectChip,
+                          {
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 4,
+                            backgroundColor: theme.colors.surface1,
+                            borderColor: theme.colors.statusWarning,
+                          },
+                        ]}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: theme.colors.statusWarning,
+                            fontSize: fontSizeSm,
+                            maxWidth: 180,
+                          }}
+                        >
+                          {formatAccountIdLabel(id)}
+                        </Text>
+                        <Icon name="X" size={11} color={theme.colors.statusWarning} />
+                      </Pressable>
+                    ))}
+                  </View>
+                </SettingsRow>
+              ) : null}
+
+              <SettingsSelect
+                label={
+                  event === "on_move"
+                    ? t("triggers.filterTargetFolderLabel")
+                    : t("triggers.filterFolderLabel")
+                }
+                value={folderSelectValue}
+                options={folderOptions}
+                onValueChange={(next) => {
+                  if (next === "__any__") {
+                    setFolder("");
+                    setTargetMailbox("");
+                  } else if (next.startsWith("custom:")) {
+                    setFolder("custom");
+                    setTargetMailbox(next.slice("custom:".length));
+                  } else {
+                    setFolder(next as StoredFolder);
+                    setTargetMailbox("");
+                  }
+                }}
+              />
+
+              {event === "on_flag_change" ? (
+                <SettingsSelect<TriggerFlagChange>
+                  label={t("triggers.filterFlagChangeLabel")}
+                  value={flagChange}
+                  options={[
+                    { label: t("triggers.filterFlagAny"), value: "any" },
+                    { label: t("triggers.filterFlagRead"), value: "read" },
+                    { label: t("triggers.filterFlagUnread"), value: "unread" },
+                    { label: t("triggers.filterFlagStarred"), value: "starred" },
+                    { label: t("triggers.filterFlagUnstarred"), value: "unstarred" },
+                  ]}
+                  onValueChange={(next) => {
+                    if (
+                      next === "any" ||
+                      next === "read" ||
+                      next === "unread" ||
+                      next === "starred" ||
+                      next === "unstarred"
+                    ) {
+                      setFlagChange(next);
+                    }
+                  }}
+                />
+              ) : null}
+
+              <SettingsRow label={t("triggers.filterFromLabel")}>
+                <TextInput
+                  value={fromContains}
+                  onChangeText={setFromContains}
+                  placeholder={t("triggers.filterFromPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.textInput,
+                    {
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      fontSize: fontSizeSm,
+                    },
+                  ]}
+                />
+              </SettingsRow>
+
+              <SettingsRow label={t("triggers.filterSubjectLabel")}>
+                <TextInput
+                  value={subjectContains}
+                  onChangeText={setSubjectContains}
+                  placeholder={t("triggers.filterSubjectPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.textInput,
+                    {
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      fontSize: fontSizeSm,
+                    },
+                  ]}
+                />
+              </SettingsRow>
+            </>
+          ) : null}
+        </SettingsCard>
+
+        {/* Collapsible Advanced Options */}
+        <SettingsCard>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setShowAdvanced((v) => !v)}
+            style={styles.collapseHeader}
+          >
+            <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Icon
+                name={showAdvanced ? "ChevronDown" : "ChevronRight"}
+                size={14}
+                color={theme.colors.foregroundMuted}
+              />
+              <Text
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: fontSizeSm + 1,
+                  fontWeight: "600",
+                }}
+              >
+                {t("triggers.advancedTitle")}
+              </Text>
+            </View>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {t("triggers.advancedSummary")}
+            </Text>
+          </Pressable>
+
+          {showAdvanced ? (
+            <>
+              <SettingsSelect<TriggerSessionMode>
+                label={t("triggers.sessionModeLabel")}
+                value={sessionMode}
+                options={[
+                  { label: t("triggers.sessionFresh"), value: "fresh" },
+                  { label: t("triggers.sessionReuseOwn"), value: "reuse_own" },
+                  { label: t("triggers.sessionExisting"), value: "existing_agent" },
+                ]}
+                onValueChange={(next) => {
+                  if (next === "fresh" || next === "reuse_own" || next === "existing_agent") {
+                    setSessionMode(next);
+                  }
+                }}
+              />
+
+              {sessionMode === "existing_agent" ? (
+                <View
+                  style={[
+                    styles.warningBanner,
+                    {
+                      marginHorizontal: 14,
+                      marginBottom: 8,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon name="Info" size={14} color={theme.colors.foregroundMuted} />
+                  <Text style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+                    {t("triggers.existingAgentPolicyNotice")}
+                  </Text>
+                </View>
+              ) : (
+                <SettingsSelect<TriggerExecutionMode>
+                  label={t("triggers.executionModeLabel")}
+                  hint={
+                    executionMode === "safe_triage"
+                      ? t("triggers.modeSafeTriageHint")
+                      : t("triggers.modeFullAgentHint")
+                  }
+                  value={executionMode}
+                  options={[
+                    { label: t("triggers.modeSafeTriage"), value: "safe_triage" },
+                    { label: t("triggers.modeFullAgent"), value: "full_agent" },
+                  ]}
+                  onValueChange={(next) => {
+                    if (next === "safe_triage" || next === "full_agent") {
+                      setExecutionMode(next);
+                    }
+                  }}
+                />
+              )}
+
+              <SettingsRow
+                label={t("triggers.allowedActionsLabel")}
+                hint={t("triggers.allowedActionsHint")}
+              >
+                <View style={{ gap: 8 }}>
+                  <View style={styles.chipWrap}>
+                    {ALL_TRIGGER_ACTIONS.map((action) => {
+                      const selected = allowedActions.includes(action);
+                      const isCapped = cappedActions.includes(action);
+                      return (
+                        <Pressable
+                          key={action}
+                          accessibilityRole="button"
+                          onPress={() => toggleAction(action)}
+                          style={[
+                            styles.selectChip,
+                            {
+                              backgroundColor: selected
+                                ? isCapped
+                                  ? theme.colors.surface1
+                                  : theme.colors.accent
+                                : theme.colors.surface0,
+                              borderColor: selected
+                                ? isCapped
+                                  ? theme.colors.statusWarning
+                                  : theme.colors.accent
+                                : theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              color: selected
+                                ? isCapped
+                                  ? theme.colors.statusWarning
+                                  : theme.colors.accentForeground
+                                : theme.colors.foreground,
+                              fontSize: fontSizeSm,
+                              fontWeight: selected ? "600" : "400",
+                            }}
+                          >
+                            {actionLabel(action)}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+
+                  {cappedActions.length > 0 ? (
+                    <View
+                      style={[
+                        styles.warningBanner,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.statusWarning,
+                        },
+                      ]}
+                    >
+                      <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+                      <Text
+                        style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}
+                      >
+                        {t("triggers.permissionCeilingWarning", {
+                          mode: globalModeLabel,
+                          actions: cappedActions.map(actionLabel).join(", "),
+                        })}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+              </SettingsRow>
+
+              {sessionMode === "fresh" ? (
+                <SettingsSwitch
+                  label={t("triggers.autoArchiveLabel")}
+                  hint={t("triggers.autoArchiveHint")}
+                  value={autoArchive}
+                  onValueChange={setAutoArchive}
+                />
+              ) : null}
+
+              {sessionMode === "existing_agent" ? (
+                <SettingsRow label={t("triggers.targetAgentLabel")}>
+                  <View style={{ gap: 8 }}>
+                    {agents.length > 0 ? (
+                      <SettingsSelect
+                        label={t("triggers.targetAgentPlaceholder")}
+                        value={
+                          agents.some((a) => a.agent.id === targetAgentId)
+                            ? targetAgentId
+                            : "__manual__"
+                        }
+                        options={[
+                          { label: t("triggers.targetAgentIdPlaceholder"), value: "__manual__" },
+                          ...agents.map((a) => ({
+                            label: `${a.agent.title || a.agent.id} (${a.agent.id.slice(0, 8)})`,
+                            value: a.agent.id,
+                          })),
+                        ]}
+                        onValueChange={(next) => {
+                          if (next !== "__manual__") {
+                            setTargetAgentId(next);
+                          }
+                        }}
+                      />
+                    ) : (
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
+                        {t("triggers.targetAgentEmpty")}
+                      </Text>
+                    )}
+                    <TextInput
+                      value={targetAgentId}
+                      onChangeText={setTargetAgentId}
+                      placeholder={t("triggers.targetAgentIdPlaceholder")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      style={[
+                        styles.textInput,
+                        {
+                          color: theme.colors.foreground,
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                          fontSize: fontSizeSm,
+                        },
+                      ]}
+                    />
+                  </View>
+                </SettingsRow>
+              ) : (
+                <>
+                  {executionMode === "full_agent" ? (
+                    <>
+                      {workspaces.length > 0 ? (
+                        <SettingsSelect
+                          label={t("triggers.workspaceLabel")}
+                          value={workspaceId || "__none__"}
+                          options={[
+                            { label: t("triggers.workspacePlaceholder"), value: "__none__" },
+                            ...workspaces.map((ws) => ({
+                              label: ws.name || ws.workspaceDirectory || ws.id,
+                              value: ws.id,
+                            })),
+                          ]}
+                          onValueChange={(next) => {
+                            setWorkspaceId(next === "__none__" ? "" : next);
+                          }}
+                        />
+                      ) : (
+                        <SettingsRow
+                          label={t("triggers.workspaceLabel")}
+                          hint={t("triggers.workspaceEmpty")}
+                        >
+                          <TextInput
+                            value={workspaceId}
+                            onChangeText={setWorkspaceId}
+                            placeholder={t("triggers.workspacePlaceholder")}
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            style={[
+                              styles.textInput,
+                              {
+                                color: theme.colors.foreground,
+                                backgroundColor: theme.colors.surface0,
+                                borderColor: theme.colors.border,
+                                fontSize: fontSizeSm,
+                              },
+                            ]}
+                          />
+                        </SettingsRow>
+                      )}
+
+                      {availableAgentModes.length > 0 ? (
+                        <SettingsSelect
+                          label={t("triggers.agentModeLabel")}
+                          value={agentModeId || "__default__"}
+                          options={[
+                            { label: t("triggers.agentModeDefault"), value: "__default__" },
+                            ...availableAgentModes.map((m) => ({ label: m.label, value: m.id })),
+                          ]}
+                          onValueChange={(next) => {
+                            setAgentModeId(next === "__default__" ? "" : next);
+                          }}
+                        />
+                      ) : null}
+                    </>
+                  ) : null}
+
+                  <SettingsSelect
+                    label={t("triggers.modelOverrideLabel")}
+                    value={modelOverrideSelectValue}
+                    options={modelOverrideOptions}
+                    onValueChange={(next) => {
+                      if (next === "__custom__") {
+                        setCustomModelMode(true);
+                      } else if (next === "__default__") {
+                        setCustomModelMode(false);
+                        setProviderModel("");
+                      } else {
+                        setCustomModelMode(false);
+                        setProviderModel(next);
+                      }
+                    }}
+                  />
+
+                  {customModelMode ? (
+                    <SettingsRow
+                      label={t("triggers.defaultModelCustom")}
+                      error={
+                        providerModelInvalid ? t("triggers.validationProviderModelInvalid") : null
+                      }
+                    >
+                      <TextInput
+                        value={providerModel}
+                        onChangeText={(text) => {
+                          setProviderModel(text);
+                          if (errorText) setErrorText(null);
+                        }}
+                        placeholder={t("triggers.defaultModelPlaceholder")}
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        style={[
+                          styles.textInput,
+                          {
+                            color: theme.colors.foreground,
+                            backgroundColor: theme.colors.surface0,
+                            borderColor: providerModelInvalid
+                              ? theme.colors.statusDanger
+                              : theme.colors.border,
+                            fontSize: fontSizeSm,
+                          },
+                        ]}
+                      />
+                    </SettingsRow>
+                  ) : null}
+                </>
+              )}
+
+              <SettingsSelect<TriggerNotifyPolicy>
+                label={t("triggers.notifyPolicyLabel")}
+                value={notifyPolicy}
+                options={[
+                  { label: t("triggers.notifyOnError"), value: "on_error" },
+                  { label: t("triggers.notifyOnAction"), value: "on_action" },
+                  { label: t("triggers.notifySilent"), value: "silent" },
+                ]}
+                onValueChange={(next) => {
+                  if (next === "on_error" || next === "on_action" || next === "silent") {
+                    setNotifyPolicy(next);
+                  }
+                }}
+              />
+
+              <SettingsSwitch
+                label={t("triggers.stopOnMatchLabel")}
+                hint={t("triggers.stopOnMatchHint")}
+                value={stopOnMatch}
+                onValueChange={setStopOnMatch}
+              />
+
+              <SettingsSwitch
+                label={t("triggers.allowCascadeLabel")}
+                hint={t("triggers.allowCascadeHint")}
+                value={allowCascade}
+                onValueChange={setAllowCascade}
+              />
+
+              {event === "on_move" || event === "on_flag_change" ? (
+                <SettingsSwitch
+                  label={t("triggers.includeRemoteSyncLabel")}
+                  hint={t("triggers.includeRemoteSyncHint")}
+                  value={includeRemoteSync}
+                  onValueChange={setIncludeRemoteSync}
+                />
+              ) : null}
+            </>
+          ) : null}
+        </SettingsCard>
+
+        <View style={styles.modalFooter}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={saving}
+            onPress={onCancel}
+            style={[
+              styles.footerBtn,
+              {
+                backgroundColor: theme.colors.surface1,
+                borderColor: theme.colors.border,
+              },
+            ]}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: fontSizeSm, fontWeight: "600" }}>
+              {t("app.cancel")}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            disabled={saving}
+            onPress={handleSubmit}
+            style={[
+              styles.footerBtn,
+              {
+                backgroundColor: theme.colors.accent,
+                borderColor: theme.colors.accent,
+                opacity: saving ? 0.5 : 1,
+              },
+            ]}
+          >
+            <Text
+              style={{
+                color: theme.colors.accentForeground,
+                fontSize: fontSizeSm,
+                fontWeight: "600",
+              }}
+            >
+              {t("app.save")}
+            </Text>
+          </Pressable>
+        </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  stackGap: {
+    gap: 12,
+  },
+  tabBar: {
+    flexDirection: "row",
+    padding: 3,
+    borderRadius: 7,
+    borderWidth: 1,
+    gap: 4,
+  },
+  tabBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingVertical: 7,
+    paddingHorizontal: 10,
+    borderRadius: 5,
+    borderWidth: 1,
+    borderColor: "transparent",
+  },
+  disabledCard: {
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 10,
+    padding: 20,
+  },
+  loadingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    padding: 14,
+  },
+  emptyWrap: {
+    paddingHorizontal: 14,
+    paddingBottom: 14,
+    gap: 10,
+  },
+  templateSection: {
+    gap: 6,
+  },
+  templateChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  collapseHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    gap: 8,
+  },
+  textInput: {
+    borderWidth: 1,
+    borderRadius: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  promptInput: {
+    borderWidth: 1,
+    borderRadius: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    minHeight: 88,
+    textAlignVertical: "top",
+  },
+  cardHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingHorizontal: 14,
+    paddingTop: 12,
+    paddingBottom: 10,
+  },
+  headerBtnGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  primaryChipBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 5,
+  },
+  listWrap: {
+    paddingHorizontal: 12,
+    paddingBottom: 12,
+    gap: 8,
+  },
+  ruleCard: {
+    borderWidth: 1,
+    borderRadius: 6,
+    padding: 10,
+    gap: 8,
+  },
+  ruleTopRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 8,
+  },
+  titleLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  badgeWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 5,
+  },
+  badge: {
+    borderWidth: 1,
+    borderRadius: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  ruleActionsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  miniBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    borderWidth: 1,
+    borderRadius: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  runCard: {
+    borderWidth: 1,
+    borderRadius: 6,
+    padding: 10,
+    gap: 4,
+  },
+  runTopLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  statusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  runActionsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+    marginTop: 4,
+  },
+  showMoreBtn: {
+    borderWidth: 1,
+    borderRadius: 5,
+    paddingVertical: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  chipWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  selectChip: {
+    borderWidth: 1,
+    borderRadius: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
+  warningBanner: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 8,
+    padding: 10,
+    borderRadius: 5,
+    borderWidth: 1,
+  },
+  modalFooter: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    gap: 8,
+    paddingTop: 4,
+  },
+  footerBtn: {
+    borderWidth: 1,
+    borderRadius: 5,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  editorTopBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-start",
+  },
+  chatModalContent: {
+    flex: 1,
+  },
+  chatViewRoot: {
+    flex: 1,
+    minHeight: 0,
+    gap: 10,
+  },
+  infoBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 5,
+    borderWidth: 1,
+  },
+  chatHeaderActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  chatFrameWrap: {
+    flex: 1,
+    minHeight: 0,
+    borderWidth: 1,
+    borderRadius: 6,
+    overflow: "hidden",
+  },
+});

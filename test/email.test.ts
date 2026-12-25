@@ -2993,11 +2993,13 @@ test("EmailService stores, retrieves, backfills, truncates, and cleans up raw EM
   }
 });
 
-test("MailDetail and SettingsScreen expose HTML, TXT, and EML display formats", async () => {
+test("MailDetail exposes HTML, TXT, and EML display formats while EmailScreen defaults to HTML by convention", async () => {
   const mailDetailPath = fileURLToPath(new URL("../client/MailDetail.tsx", import.meta.url));
+  const emailScreenPath = fileURLToPath(new URL("../client/EmailScreen.tsx", import.meta.url));
   const settingsPath = fileURLToPath(new URL("../client/SettingsScreen.tsx", import.meta.url));
-  const [mailDetailSource, settingsSource] = await Promise.all([
+  const [mailDetailSource, emailScreenSource, settingsSource] = await Promise.all([
     readFile(mailDetailPath, "utf8"),
+    readFile(emailScreenPath, "utf8"),
     readFile(settingsPath, "utf8"),
   ]);
 
@@ -3008,7 +3010,8 @@ test("MailDetail and SettingsScreen expose HTML, TXT, and EML display formats", 
   assert.ok(txtIdx > htmlIdx);
   assert.ok(emlIdx > txtIdx);
   assert.ok(mailDetailSource.includes("getMessageRawRpc"));
-  assert.ok(settingsSource.includes('t("settings.formatEml")'));
+  assert.ok(emailScreenSource.includes('const defaultFormat: MailFormat = "html";'));
+  assert.ok(!settingsSource.includes('t("settings.formatEml")'));
 });
 
 test("EmailScreen uses mutateAsync for concurrent row actions and cleans up raw EML cache on delete", async () => {
@@ -3175,7 +3178,11 @@ test("Email settings and compact accounts drawer use host Modal and the toolbar 
   assert.ok(!emailSource.includes('openScreen({ screenId: "settings" })'));
   assert.ok(settingsSource.includes("<Modal"));
   assert.ok(settingsSource.includes("export function EmailSettingsModal"));
-  assert.ok(settingsSource.includes("{open ? <EmailSettingsForm theme={theme} /> : null}"));
+  assert.ok(
+    settingsSource.includes(
+      "{open ? <EmailSettingsForm theme={theme} navigation={navigation} /> : null}",
+    ),
+  );
   assert.ok(!indexSource.includes('id: "settings"'));
   assert.ok(indexSource.includes('params: { settings: "1", nonce: String(Date.now()) }'));
   assert.ok(i18nSource.includes('folderPaneTitle: "Accounts"'));
@@ -5011,7 +5018,7 @@ test("unifiedFolders defaults to disabled with multiple accounts and falls back 
     null,
   );
 
-  // UI wiring across SettingsScreen, EmailScreen, and i18n
+  // UI wiring across EmailScreen (in-context sidebar toggle), SettingsScreen (simplified), and i18n
   const rootDir = fileURLToPath(new URL("..", import.meta.url));
   const [settingsSrc, emailScreenSrc, i18nSrc] = await Promise.all([
     readFile(join(rootDir, "client/SettingsScreen.tsx"), "utf8"),
@@ -5019,18 +5026,17 @@ test("unifiedFolders defaults to disabled with multiple accounts and falls back 
     readFile(join(rootDir, "client/i18n.ts"), "utf8"),
   ]);
 
-  assert.ok(settingsSrc.includes('label={t("settings.unifiedFolders")}'));
-  assert.ok(settingsSrc.includes("value={values.unifiedFolders}"));
-  assert.ok(settingsSrc.includes("unifiedFolders: next"));
-
+  assert.ok(!settingsSrc.includes('label={t("settings.unifiedFolders")}'));
+  assert.ok(emailScreenSrc.includes('t("app.toggleUnifiedFolders")'));
+  assert.ok(emailScreenSrc.includes("persistDisplayPreference({ unifiedFolders: !unifiedFoldersEnabled })"));
   assert.ok(emailScreenSrc.includes("settings.values.unifiedFolders"));
   assert.ok(emailScreenSrc.includes("const showUnifiedFolders = accounts.length > 1 && unifiedFoldersEnabled;"));
   assert.ok(emailScreenSrc.includes("{showUnifiedFolders && ("));
   assert.ok(emailScreenSrc.includes("resolveEffectiveAccountId("));
   assert.ok(emailScreenSrc.includes("resolveNotificationTargetAccountId("));
 
-  assert.ok(i18nSrc.includes('unifiedFolders: "Unified Folders"'));
-  assert.ok(i18nSrc.includes('unifiedFolders: "统一文件夹"'));
+  assert.ok(i18nSrc.includes('toggleUnifiedFolders: "Toggle Unified Folders"'));
+  assert.ok(i18nSrc.includes('toggleUnifiedFolders: "切换统一文件夹"'));
 });
 
 test("AccountModal split incoming/outgoing server config helpers and UI wiring", async () => {
@@ -6148,7 +6154,7 @@ test("independent privacy switches control trackers, external images, and tracki
   assert.ok(printLinksOnly.includes("track.hubspot.com/open.gif"));
   assert.ok(!printLinksOnly.includes("utm_source=digest"));
 
-  // 6. SettingsScreen, EmailScreen, MailDetail, PrivacyModals, and i18n wire all 3 independent switches
+  // 6. SettingsScreen exposes single autoLoadImages switch while EmailScreen enforces tracker & tracking-link blocking by convention
   const rootDir = fileURLToPath(new URL("..", import.meta.url));
   const [settingsSrc, emailSrc, detailSrc, modalsSrc, i18nSrc] = await Promise.all([
     readFile(join(rootDir, "client/SettingsScreen.tsx"), "utf8"),
@@ -6157,19 +6163,19 @@ test("independent privacy switches control trackers, external images, and tracki
     readFile(join(rootDir, "client/PrivacyModals.tsx"), "utf8"),
     readFile(join(rootDir, "client/i18n.ts"), "utf8"),
   ]);
-  assert.ok(settingsSrc.includes('t("settings.blockTrackers")'));
-  assert.ok(settingsSrc.includes('t("settings.blockExternalImages")'));
-  assert.ok(settingsSrc.includes('t("settings.blockTrackingLinks")'));
-  assert.ok(settingsSrc.includes("value={!values.autoLoadImages}"));
-  assert.ok(settingsSrc.includes("autoLoadImages: !next"));
-  assert.ok(settingsSrc.includes("blockTrackingLinks: next"));
-  assert.ok(emailSrc.includes("settings.values.blockTrackingLinks"));
+  assert.ok(!settingsSrc.includes('t("settings.blockTrackers")'));
+  assert.ok(!settingsSrc.includes('t("settings.blockTrackingLinks")'));
+  assert.ok(settingsSrc.includes('t("settings.autoLoadImages")'));
+  assert.ok(settingsSrc.includes("value={values.autoLoadImages}"));
+  assert.ok(settingsSrc.includes("autoLoadImages: next"));
+  assert.ok(emailSrc.includes("const blockTrackers = true;"));
+  assert.ok(emailSrc.includes("const blockTrackingLinks = true;"));
   assert.ok(emailSrc.includes("blockTrackingLinks={blockTrackingLinks}"));
   assert.ok(detailSrc.includes("warnTrackingRedirect: blockTrackingLinks"));
   assert.ok(detailSrc.includes('blockTrackingLinks ? "nolnk" : "lnk"'));
   assert.ok(modalsSrc.includes("blockTrackingLinks && item.source === \"link\""));
   assert.ok(modalsSrc.includes("blockTrackingLinks,"));
-  assert.ok(i18nSrc.includes("blockExternalImages:"));
+  assert.ok(i18nSrc.includes("autoLoadImages:"));
   assert.ok(i18nSrc.includes("blockTrackingLinks:"));
 });
 
@@ -13534,6 +13540,92 @@ test("EmailService serializes concurrent non-optimistic updateMessage and optimi
     assert.equal(finalMsg?.remoteMailbox, "Archive");
     assert.equal(finalMsg?.remoteUid, "301");
     assert.equal(finalMsg?.read, true);
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailStorage.searchMessages and EmailService.findMessageOwnerAccount/composeReply/composeForward fail closed on empty allowedAccountIds", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-empty-acl-"));
+  const service = new EmailService({ dataDir });
+  try {
+    const now = "2026-12-25T00:00:00.000Z";
+    for (const accId of ["acc-1", "acc-2"]) {
+      await service.storage.saveAccount({
+        id: accId,
+        name: accId,
+        email: `${accId}@example.com`,
+        color: "#3b82f6",
+        presetId: "custom",
+        receiveProtocol: "imap",
+        receiveHost: "imap.example.com",
+        receivePort: 993,
+        receiveSecurity: "tls",
+        smtpHost: "smtp.example.com",
+        smtpPort: 465,
+        smtpSecurity: "tls",
+        username: `${accId}@example.com`,
+        password: "secret",
+        lastSyncAt: now,
+        lastError: null,
+        createdAt: now,
+      });
+      await service.storage.saveMessageBody(accId, `msg-${accId}`, {
+        text: `Body for ${accId}`,
+        html: null,
+        attachments: [],
+        hasExternalImages: false,
+        externalImageOrigins: [],
+      });
+      await service.storage.mutateAccountIndex(accId, (idx) => {
+        idx.messages.push({
+          id: `msg-${accId}`,
+          accountId: accId,
+          folder: "inbox",
+          subject: `Subject ${accId}`,
+          from: { address: "sender@example.com" },
+          to: [{ address: `${accId}@example.com` }],
+          date: now,
+          snippet: `Snippet ${accId}`,
+          read: false,
+          starred: false,
+          hasAttachments: false,
+          attachmentCount: 0,
+        });
+      });
+    }
+
+    // undefined means unrestricted -> sees both accounts
+    const unrestricted = await service.searchMessages({ folder: "all" });
+    assert.equal(unrestricted.total, 2);
+
+    // [] means empty whitelist intersection -> MUST fail closed (0 results, never all accounts)
+    const emptySearch = await service.searchMessages({ folder: "all", allowedAccountIds: [] });
+    assert.equal(emptySearch.total, 0);
+    assert.deepEqual(emptySearch.messages, []);
+
+    await assert.rejects(
+      () => service.findMessageOwnerAccount("msg-acc-1", []),
+      /Message not found/i,
+    );
+    await assert.rejects(
+      () => service.composeReply({ messageId: "msg-acc-1", allowedAccountIds: [] }),
+      /Message not found|Access denied/i,
+    );
+    await assert.rejects(
+      () =>
+        service.composeReply({
+          messageId: "msg-acc-1",
+          accountId: "acc-1",
+          allowedAccountIds: [],
+        }),
+      /Access denied/i,
+    );
+    await assert.rejects(
+      () => service.composeForward({ messageId: "msg-acc-1", to: ["x@example.com"], allowedAccountIds: [] }),
+      /Message not found|Access denied/i,
+    );
   } finally {
     service.dispose();
     await rm(dataDir, { recursive: true, force: true });

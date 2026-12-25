@@ -539,7 +539,14 @@ export const RemoteOpKindSchema = z.enum([
 export type RemoteOpKind = z.infer<typeof RemoteOpKindSchema>;
 
 export const EmailEventSchema = z.object({
-  type: z.enum(["updated", "syncStart", "syncEnd", "newMail", "remoteOpFailed"]),
+  type: z.enum([
+    "updated",
+    "syncStart",
+    "syncEnd",
+    "newMail",
+    "remoteOpFailed",
+    "triggersUpdated",
+  ]),
   accountId: z.string().optional(),
   unreadCount: z.number().int().nonnegative().optional(),
   op: RemoteOpKindSchema.optional(),
@@ -555,4 +562,266 @@ export const emailEventsSub = defineSubscription({
   name: "email.events",
   input: z.object({}),
   event: EmailEventSchema,
+});
+
+// ---------------------------------------------------------------------------
+// Email Event Triggers
+// ---------------------------------------------------------------------------
+
+export const TriggerEventTypeSchema = z.enum([
+  "on_receive",
+  "on_sent",
+  "on_move",
+  "on_flag_change",
+]);
+export type TriggerEventType = z.infer<typeof TriggerEventTypeSchema>;
+
+export const TriggerFlagChangeSchema = z.enum([
+  "any",
+  "read",
+  "unread",
+  "starred",
+  "unstarred",
+]);
+export type TriggerFlagChange = z.infer<typeof TriggerFlagChangeSchema>;
+
+export const TriggerExecutionModeSchema = z.enum(["safe_triage", "full_agent"]);
+export type TriggerExecutionMode = z.infer<typeof TriggerExecutionModeSchema>;
+
+export const TriggerSessionModeSchema = z.enum([
+  "fresh",
+  "reuse_own",
+  "existing_agent",
+]);
+export type TriggerSessionMode = z.infer<typeof TriggerSessionModeSchema>;
+
+export const TriggerNotifyPolicySchema = z.enum([
+  "on_error",
+  "on_action",
+  "silent",
+]);
+export type TriggerNotifyPolicy = z.infer<typeof TriggerNotifyPolicySchema>;
+
+export const TriggerActionSchema = z.enum([
+  "move",
+  "flag",
+  "save_draft",
+  "send",
+  "reply",
+  "forward",
+]);
+export type TriggerAction = z.infer<typeof TriggerActionSchema>;
+
+export const DEFAULT_SAFE_TRIGGER_ACTIONS: readonly TriggerAction[] = [
+  "move",
+  "flag",
+  "save_draft",
+];
+
+export const TriggerFilterSchema = z.object({
+  accountIds: z.array(SafeAccountIdSchema).default([]),
+  folder: StoredFolderSchema.optional(),
+  targetMailbox: z.string().trim().min(1).max(256).optional(),
+  flagChange: TriggerFlagChangeSchema.optional(),
+  fromContains: z.string().trim().max(200).optional(),
+  subjectContains: z.string().trim().max(200).optional(),
+});
+export type TriggerFilter = z.infer<typeof TriggerFilterSchema>;
+
+export function isValidProviderModel(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (/\s/.test(trimmed)) return false;
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx <= 0 || slashIdx === trimmed.length - 1) return false;
+  return true;
+}
+
+export const OptionalProviderModelSchema = z
+  .string()
+  .trim()
+  .max(256)
+  .refine(isValidProviderModel, {
+    message: 'Provider/model must be in "provider/model" format (e.g. claude/claude-haiku-4-5).',
+  });
+
+export const TriggerRuleSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  name: z.string().trim().min(1).max(120),
+  enabled: z.boolean().default(true),
+  event: TriggerEventTypeSchema,
+  includeRemoteSync: z.boolean().default(false),
+  filter: TriggerFilterSchema.default({ accountIds: [] }),
+  prompt: z.string().trim().min(1).max(16_000),
+  executionMode: TriggerExecutionModeSchema.default("safe_triage"),
+  allowedActions: z
+    .array(TriggerActionSchema)
+    .default(["move", "flag", "save_draft"]),
+  sessionMode: TriggerSessionModeSchema.default("fresh"),
+  autoArchive: z.boolean().default(true),
+  reuseAgentId: z.string().trim().min(1).nullable().optional(),
+  reuseSessionSignature: z.string().trim().min(1).nullable().optional(),
+  targetAgentId: z.string().trim().max(256).optional(),
+  providerModel: z.string().trim().max(256).optional(),
+  workspaceId: z.string().trim().max(256).optional(),
+  agentModeId: z.string().trim().max(128).optional(),
+  stopOnMatch: z.boolean().default(false),
+  allowCascade: z.boolean().default(false),
+  notifyPolicy: TriggerNotifyPolicySchema.default("on_error"),
+  timeoutSeconds: z.number().int().min(30).max(900).default(180),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type TriggerRule = z.infer<typeof TriggerRuleSchema>;
+
+export const TriggerRuleInputSchema = z.object({
+  id: z.string().trim().min(1).max(128).optional(),
+  name: z.string().trim().min(1).max(120),
+  enabled: z.boolean().default(true),
+  event: TriggerEventTypeSchema,
+  includeRemoteSync: z.boolean().default(false),
+  filter: TriggerFilterSchema.default({ accountIds: [] }),
+  prompt: z.string().trim().min(1).max(16_000),
+  executionMode: TriggerExecutionModeSchema.default("safe_triage"),
+  allowedActions: z
+    .array(TriggerActionSchema)
+    .default(["move", "flag", "save_draft"]),
+  sessionMode: TriggerSessionModeSchema.default("fresh"),
+  autoArchive: z.boolean().default(true),
+  targetAgentId: z.string().trim().max(256).optional(),
+  providerModel: OptionalProviderModelSchema.optional(),
+  workspaceId: z.string().trim().max(256).optional(),
+  agentModeId: z.string().trim().max(128).optional(),
+  stopOnMatch: z.boolean().default(false),
+  allowCascade: z.boolean().default(false),
+  notifyPolicy: TriggerNotifyPolicySchema.default("on_error"),
+  timeoutSeconds: z.number().int().min(30).max(900).default(180),
+});
+export type TriggerRuleInput = z.infer<typeof TriggerRuleInputSchema>;
+
+export const TriggerGlobalConfigSchema = z.object({
+  defaultProviderModel: OptionalProviderModelSchema.default(""),
+  maxConcurrency: z.number().int().min(1).max(5).default(2),
+  maxPerSyncBatch: z.number().int().min(1).max(100).default(20),
+  defaultTimeoutSeconds: z.number().int().min(30).max(900).default(180),
+});
+export type TriggerGlobalConfig = z.infer<typeof TriggerGlobalConfigSchema>;
+
+export const TriggerRunStatusSchema = z.enum([
+  "queued",
+  "running",
+  "completed",
+  "awaiting_permission",
+  "failed",
+  "timeout",
+  "canceled",
+]);
+export type TriggerRunStatus = z.infer<typeof TriggerRunStatusSchema>;
+
+export const TriggerActionRecordSchema = z.object({
+  tool: z.string(),
+  summary: z.string(),
+  timestamp: z.string(),
+});
+export type TriggerActionRecord = z.infer<typeof TriggerActionRecordSchema>;
+
+export const TriggerRunRecordSchema = z.object({
+  id: z.string(),
+  ruleId: z.string(),
+  ruleName: z.string(),
+  event: TriggerEventTypeSchema,
+  eventDetail: z.string().optional(),
+  accountId: z.string(),
+  messageId: z.string(),
+  messageSubject: z.string(),
+  messageFrom: z.string(),
+  sessionMode: TriggerSessionModeSchema,
+  executionMode: TriggerExecutionModeSchema,
+  agentId: z.string().optional(),
+  status: TriggerRunStatusSchema,
+  actions: z.array(TriggerActionRecordSchema).default([]),
+  responseSummary: z.string().optional(),
+  error: z.string().optional(),
+  cascadeDepth: z.number().int().nonnegative().default(0),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+});
+export type TriggerRunRecord = z.infer<typeof TriggerRunRecordSchema>;
+
+export const getTriggersStateRpc = defineRpc({
+  name: "email.triggers.state",
+  input: z.object({}),
+  output: z.object({
+    config: TriggerGlobalConfigSchema,
+    rules: z.array(TriggerRuleSchema),
+    runs: z.array(TriggerRunRecordSchema),
+    activeCount: z.number().int().nonnegative(),
+    queuedCount: z.number().int().nonnegative(),
+  }),
+});
+
+export const saveTriggerConfigRpc = defineRpc({
+  name: "email.triggers.config.save",
+  input: TriggerGlobalConfigSchema,
+  output: z.object({
+    config: TriggerGlobalConfigSchema,
+  }),
+});
+
+export const saveTriggerRuleRpc = defineRpc({
+  name: "email.triggers.rules.save",
+  input: TriggerRuleInputSchema,
+  output: z.object({
+    rule: TriggerRuleSchema,
+  }),
+});
+
+export const deleteTriggerRuleRpc = defineRpc({
+  name: "email.triggers.rules.delete",
+  input: z.object({
+    id: z.string().trim().min(1).max(128),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});
+
+export const reorderTriggerRulesRpc = defineRpc({
+  name: "email.triggers.rules.reorder",
+  input: z.object({
+    ruleIds: z.array(z.string().trim().min(1).max(128)),
+  }),
+  output: z.object({
+    rules: z.array(TriggerRuleSchema),
+  }),
+});
+
+export const resetTriggerRuleSessionRpc = defineRpc({
+  name: "email.triggers.rules.reset_session",
+  input: z.object({
+    id: z.string().trim().min(1).max(128),
+  }),
+  output: z.object({
+    rule: TriggerRuleSchema,
+  }),
+});
+
+export const retryTriggerRunRpc = defineRpc({
+  name: "email.triggers.runs.retry",
+  input: z.object({
+    runId: z.string().trim().min(1).max(128),
+  }),
+  output: z.object({
+    queued: z.boolean(),
+    runId: z.string(),
+  }),
+});
+
+export const clearTriggerRunsRpc = defineRpc({
+  name: "email.triggers.runs.clear",
+  input: z.object({}),
+  output: z.object({
+    cleared: z.number().int().nonnegative(),
+  }),
 });

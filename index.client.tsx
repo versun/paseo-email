@@ -64,6 +64,20 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const removeAutomationsCmd = client.addCommandCenterItem({
+    id: "open-email-automations",
+    title: emailTranslations.message("cmd.openAutomations"),
+    icon: "Zap",
+    context: "global",
+    keywords: ["email", "automation", "trigger", "rule", "ai", "邮件", "自动化", "触发器", "规则"],
+    onSelect({ openScreen }) {
+      openScreen({
+        screenId: "email",
+        params: { automations: "1", nonce: String(Date.now()) },
+      });
+    },
+  });
+
   const removeSlash = client.addSlashCommand({
     name: "email",
     description: emailTranslations.message("cmd.slashDesc"),
@@ -92,6 +106,7 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     removeAttachmentSource();
     removeSlash();
+    removeAutomationsCmd();
     removeSettingsCmd();
     removeComposeCmd();
     removeOpenCmd();

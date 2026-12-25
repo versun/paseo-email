@@ -1,10 +1,14 @@
+import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { EmailAgentTools } from "./server/agent-tools";
 import { EmailService } from "./server/service";
+import { EmailTriggerEngine } from "./server/triggers";
 import {
   batchMessagesRpc,
+  clearTriggerRunsRpc,
   deleteAccountRpc,
   deleteMessageRpc,
+  deleteTriggerRuleRpc,
   emailEventsSub,
   EmailSettings,
   emptySpamRpc,
@@ -13,11 +17,17 @@ import {
   getAttachmentRpc,
   getMessageRawRpc,
   getMessageRpc,
+  getTriggersStateRpc,
   listAccountMailboxesRpc,
   listMessagesRpc,
   listStateRpc,
+  reorderTriggerRulesRpc,
+  resetTriggerRuleSessionRpc,
+  retryTriggerRunRpc,
   saveAccountRpc,
   saveDraftRpc,
+  saveTriggerConfigRpc,
+  saveTriggerRuleRpc,
   searchEmailAttachmentsRpc,
   sendEmailRpc,
   syncAccountsRpc,
@@ -40,7 +50,9 @@ export default function contribute(server: PluginServerContext) {
       agentTools.configure({
         aiToolsEnabled: state.values.aiToolsEnabled,
         aiPermissionMode: state.values.aiPermissionMode,
-        aiAllowBackgroundAgents: state.values.aiAllowBackgroundAgents,
+        // Plan C CoC: general background agents are always disabled;
+        // background email automation is explicitly authorized via Email Automations rules.
+        aiAllowBackgroundAgents: false,
         aiAllowedAccountIds: state.values.aiAllowedAccountIds,
       });
     } else {
@@ -57,11 +69,35 @@ export default function contribute(server: PluginServerContext) {
   const stopSettings = settings.subscribe((state) => {
     applySettings(state);
   });
+
+  const serverPaseo = (server as unknown as { paseo?: PaseoApi }).paseo ?? null;
+  const triggers = new EmailTriggerEngine({
+    service,
+    notifications: server.notifications,
+    getAiConfig: () => agentTools.getConfig(),
+    settingsReady,
+    serverPaseo,
+  });
+
+  agentTools.setTriggerIntegration({
+    resolveActiveContext: (agentId) => triggers.resolveActiveAgentContext(agentId),
+    resolveActiveOrigin: (agentId) => triggers.resolveActiveAgentOrigin(agentId),
+    recordAction: (runId, record) => triggers.recordAction(runId, record),
+    onContextPaseo: (paseo) => triggers.observeContextPaseo(paseo),
+  });
+
   const stopAgentTools = agentTools.install(server, { ready: settingsReady });
+  triggers.start();
 
-  server.handle(listStateRpc, async () => service.getState());
+  server.handle(listStateRpc, async (_input, context) => {
+    triggers.observeContextPaseo(context.paseo);
+    return service.getState();
+  });
 
-  server.handle(listMessagesRpc, async (input) => service.listMessages(input));
+  server.handle(listMessagesRpc, async (input, context) => {
+    triggers.observeContextPaseo(context.paseo);
+    return service.listMessages(input);
+  });
 
   server.handle(getMessageRpc, async (input) => ({
     message: await service.getMessage(input.accountId, input.id),
@@ -84,22 +120,27 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(listAccountMailboxesRpc, async (input) => service.listAccountMailboxes(input));
 
-  server.handle(syncAccountsRpc, async (input) =>
-    service.syncAccounts({ accountId: input.accountId, notify: false }),
-  );
+  server.handle(syncAccountsRpc, async (input, context) => {
+    triggers.observeContextPaseo(context.paseo);
+    return service.syncAccounts({ accountId: input.accountId, notify: false });
+  });
 
-  server.handle(updateMessageRpc, async (input) => ({
-    message: await service.updateMessage({ ...input, optimistic: true }),
-  }));
+  server.handle(updateMessageRpc, async (input, context) => {
+    triggers.observeContextPaseo(context.paseo);
+    return {
+      message: await service.updateMessage({ ...input, optimistic: true }),
+    };
+  });
 
   server.handle(deleteMessageRpc, async (input) => {
     await service.deleteMessagePermanently(input.accountId, input.id, { optimistic: true });
     return { ok: true };
   });
 
-  server.handle(batchMessagesRpc, async (input) =>
-    service.batchMessages(input, { optimistic: true }),
-  );
+  server.handle(batchMessagesRpc, async (input, context) => {
+    triggers.observeContextPaseo(context.paseo);
+    return service.batchMessages(input, { optimistic: true });
+  });
 
   server.handle(emptyTrashRpc, async (input) => ({
     deleted: await service.emptyTrash(input.accountId, { optimistic: true }),
@@ -109,9 +150,12 @@ export default function contribute(server: PluginServerContext) {
     deleted: await service.emptySpam(input.accountId, { optimistic: true }),
   }));
 
-  server.handle(sendEmailRpc, async (input) => ({
-    message: await service.sendEmail(input),
-  }));
+  server.handle(sendEmailRpc, async (input, context) => {
+    triggers.observeContextPaseo(context.paseo);
+    return {
+      message: await service.sendEmail(input),
+    };
+  });
 
   server.handle(saveDraftRpc, async (input) => ({
     message: await service.saveDraft(input),
@@ -125,14 +169,57 @@ export default function contribute(server: PluginServerContext) {
     agentTools.searchAttachments(input.query),
   );
 
+  server.handle(getTriggersStateRpc, async (_input, context) => {
+    triggers.observeContextPaseo(context.paseo);
+    return triggers.getState();
+  });
+
+  server.handle(saveTriggerConfigRpc, async (input, context) => {
+    triggers.observeContextPaseo(context.paseo);
+    return { config: await triggers.saveConfig(input) };
+  });
+
+  server.handle(saveTriggerRuleRpc, async (input, context) => {
+    triggers.observeContextPaseo(context.paseo);
+    return { rule: await triggers.saveRule(input) };
+  });
+
+  server.handle(deleteTriggerRuleRpc, async (input) => {
+    await triggers.deleteRule(input.id);
+    return { ok: true };
+  });
+
+  server.handle(reorderTriggerRulesRpc, async (input) => ({
+    rules: await triggers.reorderRules(input.ruleIds),
+  }));
+
+  server.handle(resetTriggerRuleSessionRpc, async (input, context) => {
+    triggers.observeContextPaseo(context.paseo);
+    return { rule: await triggers.resetRuleSession(input.id, context.paseo) };
+  });
+
+  server.handle(retryTriggerRunRpc, async (input, context) => {
+    triggers.observeContextPaseo(context.paseo);
+    return triggers.retryRun(input.runId, context.paseo);
+  });
+
+  server.handle(clearTriggerRunsRpc, async () => ({
+    cleared: await triggers.clearRuns(),
+  }));
+
   server.handle(emailEventsSub, (_input, context) => {
+    const releaseSubPaseo = triggers.registerSubscriptionPaseo(context.paseo);
     const unsubscribe = service.subscribe((event) => {
       void context.push(event).catch(() => {});
     });
-    return unsubscribe;
+    return () => {
+      unsubscribe();
+      releaseSubPaseo();
+    };
   });
 
   return () => {
+    triggers.dispose();
     stopAgentTools();
     stopSettings();
     service.dispose();

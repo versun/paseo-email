@@ -48,6 +48,7 @@ import {
 } from "../shared/format";
 import { buildBatchEmailPrintHtml, resolveBatchPrintTitle } from "../shared/print-html";
 import { AccountModal } from "./AccountModal";
+import { AutomationsModal, TRIGGERS_QUERY_KEY } from "./AutomationsModal";
 import { ComposeModal, type ComposeSeed } from "./ComposeModal";
 import { useEmailTranslation } from "./i18n";
 import { MailDetail, type MoveFolderOption } from "./MailDetail";
@@ -78,11 +79,15 @@ const DETAIL_KEY = ["email", "detail"];
 const MAX_PAGE_LIMIT = 2000;
 const MODAL_TRANSITION_DELAY_MS = 200;
 
-type OverlayModalKind = "drawer" | "account" | "settings" | "compose";
+type OverlayModalKind = "drawer" | "account" | "settings" | "automations" | "compose";
 
 type SortField = "date" | "subject" | "correspondent" | "starred" | "unread";
 type SortDir = "asc" | "desc";
-type DisplayPrefPatch = Partial<{ layoutMode: LayoutMode; messageListStyle: MessageListStyle }>;
+type DisplayPrefPatch = Partial<{
+  layoutMode: LayoutMode;
+  messageListStyle: MessageListStyle;
+  unifiedFolders: boolean;
+}>;
 type BatchActionInput =
   | { kind: "star"; messages: MessageSummary[]; starred: boolean }
   | { kind: "read"; messages: MessageSummary[]; read: boolean }
@@ -152,7 +157,7 @@ function badgeForFolder(counts: FolderCounts, id: FolderId): number {
   }
 }
 
-export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
+export function EmailScreen({ theme, layout, params, navigation }: PluginScreenProps) {
   const { t, locale } = useEmailTranslation();
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -171,14 +176,21 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const settings = useSettings(EmailSettings);
   const autoLoadImages =
     settings.status === "ready" ? Boolean(settings.values.autoLoadImages) : false;
-  const defaultFormat: MailFormat =
-    settings.status === "ready" ? settings.values.defaultFormat : "html";
-  const blockTrackers =
-    settings.status === "ready" ? Boolean(settings.values.blockTrackers) : true;
-  const blockTrackingLinks =
-    settings.status === "ready" ? Boolean(settings.values.blockTrackingLinks) : true;
-  const unifiedFoldersEnabled =
-    settings.status === "ready" ? Boolean(settings.values.unifiedFolders) : false;
+  const defaultFormat: MailFormat = "html";
+  const blockTrackers = true;
+  const blockTrackingLinks = true;
+  const aiToolsEnabled =
+    settings.status === "ready" ? Boolean(settings.values.aiToolsEnabled) : true;
+  const aiPermissionMode =
+    settings.status === "ready" ? settings.values.aiPermissionMode : "draft_only";
+  const aiAllowedAccountIds =
+    settings.status === "ready" ? settings.values.aiAllowedAccountIds : [];
+  const syncIntervalMinutes =
+    settings.status === "ready" ? settings.values.syncIntervalMinutes : 5;
+  const persistedUnifiedFolders =
+    settings.status === "ready" ? Boolean(settings.values.unifiedFolders) : null;
+  const [unifiedFoldersOverride, setUnifiedFoldersOverride] = useState<boolean | null>(null);
+  const unifiedFoldersEnabled = unifiedFoldersOverride ?? persistedUnifiedFolders ?? false;
 
   const stateQuery = useQuery({
     queryKey: STATE_KEY,
@@ -255,6 +267,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<AccountPublic | null>(null);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [automationsModalOpen, setAutomationsModalOpen] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeSeed, setComposeSeed] = useState<ComposeSeed | null>(null);
   const modalTransitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -263,6 +276,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     drawer: false,
     account: false,
     settings: false,
+    automations: false,
     compose: false,
   });
 
@@ -284,11 +298,13 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         (target !== "drawer" && openState.drawer) ||
         (target !== "account" && openState.account) ||
         (target !== "settings" && openState.settings) ||
+        (target !== "automations" && openState.automations) ||
         (target !== "compose" && openState.compose);
 
       if (target !== "drawer") setCompactDrawerOpen(false);
       if (target !== "account") setAccountModalOpen(false);
       if (target !== "settings") setSettingsModalOpen(false);
+      if (target !== "automations") setAutomationsModalOpen(false);
       if (target !== "compose") setComposeOpen(false);
 
       if (hasOtherOpenModal || hadPendingTransition) {
@@ -313,12 +329,19 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     setCompactDrawerOpen(false);
     setAccountModalOpen(false);
     setSettingsModalOpen(false);
+    setAutomationsModalOpen(false);
     setComposeOpen(false);
   }, [clearModalTransitionTimer]);
 
   const openSettingsModal = useCallback(() => {
     scheduleOverlayOpen("settings", () => {
       setSettingsModalOpen(true);
+    });
+  }, [scheduleOverlayOpen]);
+
+  const openAutomationsModal = useCallback(() => {
+    scheduleOverlayOpen("automations", () => {
+      setAutomationsModalOpen(true);
     });
   }, [scheduleOverlayOpen]);
 
@@ -366,14 +389,29 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       if (patch.messageListStyle && patch.messageListStyle !== listStyle) {
         nextPatch.messageListStyle = patch.messageListStyle;
       }
-      if (!nextPatch.layoutMode && !nextPatch.messageListStyle) return;
+      if (
+        patch.unifiedFolders !== undefined &&
+        patch.unifiedFolders !== unifiedFoldersEnabled
+      ) {
+        nextPatch.unifiedFolders = patch.unifiedFolders;
+      }
+      if (
+        !nextPatch.layoutMode &&
+        !nextPatch.messageListStyle &&
+        nextPatch.unifiedFolders === undefined
+      ) {
+        return;
+      }
 
       if (nextPatch.layoutMode) setLayoutModeOverride(nextPatch.layoutMode);
       if (nextPatch.messageListStyle) setListStyleOverride(nextPatch.messageListStyle);
+      if (nextPatch.unifiedFolders !== undefined) {
+        setUnifiedFoldersOverride(nextPatch.unifiedFolders);
+      }
       pendingPrefPatchRef.current = { ...pendingPrefPatchRef.current, ...nextPatch };
       setPrefSaveTick((n) => n + 1);
     },
-    [settings.status, layoutMode, listStyle],
+    [settings.status, layoutMode, listStyle, unifiedFoldersEnabled],
   );
 
   useEffect(() => {
@@ -384,7 +422,9 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       const valuesMatched =
         (!awaiting.patch.layoutMode || settings.values.layoutMode === awaiting.patch.layoutMode) &&
         (!awaiting.patch.messageListStyle ||
-          settings.values.messageListStyle === awaiting.patch.messageListStyle);
+          settings.values.messageListStyle === awaiting.patch.messageListStyle) &&
+        (awaiting.patch.unifiedFolders === undefined ||
+          settings.values.unifiedFolders === awaiting.patch.unifiedFolders);
       if (settings.revision === awaiting.revision && !valuesMatched) {
         return;
       }
@@ -394,6 +434,12 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       }
       if (awaiting.patch.messageListStyle && !pendingPrefPatchRef.current?.messageListStyle) {
         setListStyleOverride((curr) => (curr === awaiting.patch.messageListStyle ? null : curr));
+      }
+      if (
+        awaiting.patch.unifiedFolders !== undefined &&
+        pendingPrefPatchRef.current?.unifiedFolders === undefined
+      ) {
+        setUnifiedFoldersOverride((curr) => (curr === awaiting.patch.unifiedFolders ? null : curr));
       }
     }
 
@@ -411,13 +457,26 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     if (batch.messageListStyle && batch.messageListStyle !== settings.values.messageListStyle) {
       effectiveBatch.messageListStyle = batch.messageListStyle;
     }
+    if (
+      batch.unifiedFolders !== undefined &&
+      batch.unifiedFolders !== settings.values.unifiedFolders
+    ) {
+      effectiveBatch.unifiedFolders = batch.unifiedFolders;
+    }
 
-    if (!effectiveBatch.layoutMode && !effectiveBatch.messageListStyle) {
+    if (
+      !effectiveBatch.layoutMode &&
+      !effectiveBatch.messageListStyle &&
+      effectiveBatch.unifiedFolders === undefined
+    ) {
       if (batch.layoutMode) {
         setLayoutModeOverride((curr) => (curr === batch.layoutMode ? null : curr));
       }
       if (batch.messageListStyle) {
         setListStyleOverride((curr) => (curr === batch.messageListStyle ? null : curr));
+      }
+      if (batch.unifiedFolders !== undefined) {
+        setUnifiedFoldersOverride((curr) => (curr === batch.unifiedFolders ? null : curr));
       }
       return;
     }
@@ -443,6 +502,14 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         if (effectiveBatch.messageListStyle && !pendingPrefPatchRef.current?.messageListStyle) {
           setListStyleOverride((curr) => (curr === effectiveBatch.messageListStyle ? null : curr));
         }
+        if (
+          effectiveBatch.unifiedFolders !== undefined &&
+          pendingPrefPatchRef.current?.unifiedFolders === undefined
+        ) {
+          setUnifiedFoldersOverride((curr) =>
+            curr === effectiveBatch.unifiedFolders ? null : curr,
+          );
+        }
         toast.error(t("settings.saveError"));
         if (pendingPrefPatchRef.current) {
           setPrefSaveTick((n) => n + 1);
@@ -454,6 +521,17 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
       setPrefSaveTick((n) => n + 1);
     })();
   }, [settings, prefSaveTick, t, toast]);
+
+  useEffect(() => {
+    if (
+      persistedUnifiedFolders !== null &&
+      !savingPrefRef.current &&
+      !awaitingSaveRef.current &&
+      pendingPrefPatchRef.current?.unifiedFolders === undefined
+    ) {
+      setUnifiedFoldersOverride(null);
+    }
+  }, [persistedUnifiedFolders]);
 
   useEffect(() => {
     if (
@@ -642,6 +720,10 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
   const onEmailEventRef = useRef<(event: EmailSubscriptionEvent) => void>(() => {});
   onEmailEventRef.current = (event) => {
+    if (event.type === "triggersUpdated") {
+      void queryClient.invalidateQueries({ queryKey: TRIGGERS_QUERY_KEY });
+      return;
+    }
     void queryClient.invalidateQueries({ queryKey: STATE_KEY });
     if (
       event.type === "updated" ||
@@ -766,6 +848,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
   const lastDeepLinkKeyRef = useRef<string | null>(null);
   const lastSettingsDeepLinkKeyRef = useRef<string | null>(null);
+  const lastAutomationsDeepLinkKeyRef = useRef<string | null>(null);
 
   const accountCount = stateQuery.data?.accounts.length ?? 0;
   accountCountRef.current = accountCount;
@@ -800,6 +883,17 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     lastSettingsDeepLinkKeyRef.current = settingsDeepLinkKey;
     openSettingsModal();
   }, [params.settings, params.nonce, openSettingsModal]);
+
+  useEffect(() => {
+    if (params.automations !== "1") {
+      lastAutomationsDeepLinkKeyRef.current = null;
+      return;
+    }
+    const automationsDeepLinkKey = params.nonce ?? "open";
+    if (lastAutomationsDeepLinkKeyRef.current === automationsDeepLinkKey) return;
+    lastAutomationsDeepLinkKeyRef.current = automationsDeepLinkKey;
+    openAutomationsModal();
+  }, [params.automations, params.nonce, openAutomationsModal]);
 
   // Handle deep-link screen params (compose / notification tap)
   useEffect(() => {
@@ -2152,6 +2246,7 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
     drawer: compactAccountsModalOpen,
     account: accountModalOpen,
     settings: settingsModalOpen,
+    automations: automationsModalOpen,
     compose: composeOpen,
   };
 
@@ -2337,6 +2432,28 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
             {t("app.folderPaneTitle")}
           </Text>
           <View style={styles.paneSubHeaderActions}>
+            {accounts.length > 1 && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("app.toggleUnifiedFolders")}
+                disabled={settings.status !== "ready"}
+                hitSlop={6}
+                onPress={() =>
+                  persistDisplayPreference({ unifiedFolders: !unifiedFoldersEnabled })
+                }
+                style={{ opacity: settings.status === "ready" ? 1 : 0.45 }}
+              >
+                <Icon
+                  name="Layers"
+                  size={14}
+                  color={
+                    unifiedFoldersEnabled
+                      ? theme.colors.accent
+                      : theme.colors.foregroundMuted
+                  }
+                />
+              </Pressable>
+            )}
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("app.addAccount")}
@@ -2519,6 +2636,39 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
 
       {/* Folder Pane Footer */}
       <View style={[styles.folderPaneFooter, { borderTopColor: theme.colors.border }]}>
+        {inDrawer && accounts.length > 1 && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("app.toggleUnifiedFolders")}
+            disabled={settings.status !== "ready"}
+            onPress={() => persistDisplayPreference({ unifiedFolders: !unifiedFoldersEnabled })}
+            style={({ pressed }) => [
+              styles.folderFooterBtn,
+              inDrawer && styles.folderFooterBtnDrawer,
+              pressed && { backgroundColor: theme.colors.surface2 },
+              settings.status !== "ready" && { opacity: 0.45 },
+            ]}
+          >
+            <Icon
+              name="Layers"
+              size={14}
+              color={
+                unifiedFoldersEnabled ? theme.colors.accent : theme.colors.foregroundMuted
+              }
+            />
+            <Text
+              numberOfLines={1}
+              style={{
+                flex: 1,
+                fontSize: fontSizeSm + 1,
+                fontWeight: unifiedFoldersEnabled ? "600" : "500",
+                color: unifiedFoldersEnabled ? theme.colors.accent : theme.colors.foreground,
+              }}
+            >
+              {t("app.allAccounts")}
+            </Text>
+          </Pressable>
+        )}
         {inDrawer && (
           <Pressable
             accessibilityRole="button"
@@ -2544,6 +2694,29 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
             </Text>
           </Pressable>
         )}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={t("app.automations")}
+          onPress={openAutomationsModal}
+          style={({ pressed }) => [
+            styles.folderFooterBtn,
+            inDrawer && styles.folderFooterBtnDrawer,
+            pressed && { backgroundColor: theme.colors.surface2 },
+          ]}
+        >
+          <Icon name="Zap" size={14} color={theme.colors.accent} />
+          <Text
+            numberOfLines={1}
+            style={{
+              flex: 1,
+              fontSize: fontSizeSm + 1,
+              fontWeight: "500",
+              color: theme.colors.foreground,
+            }}
+          >
+            {t("app.automations")}
+          </Text>
+        </Pressable>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("app.settings")}
@@ -3975,7 +4148,34 @@ export function EmailScreen({ theme, layout, params }: PluginScreenProps) {
         open={settingsModalOpen}
         onOpenChange={setSettingsModalOpen}
         theme={theme}
+        navigation={navigation}
         compact={layout.compact}
+      />
+
+      <AutomationsModal
+        open={automationsModalOpen}
+        onOpenChange={setAutomationsModalOpen}
+        theme={theme}
+        navigation={navigation}
+        compact={layout.compact}
+        accounts={accounts}
+        aiToolsEnabled={aiToolsEnabled}
+        aiPermissionMode={aiPermissionMode}
+        aiAllowedAccountIds={aiAllowedAccountIds}
+        syncIntervalMinutes={syncIntervalMinutes}
+        onEnableAutoSync={async () => {
+          if (settings.status !== "ready" || settings.saving) return;
+          const ok = await settings.save(
+            { ...settings.values, syncIntervalMinutes: 5 },
+            settings.revision,
+          );
+          if (ok) {
+            toast.show(t("triggers.enableAutoSyncSuccess"), { variant: "success" });
+          } else {
+            toast.error(t("settings.saveError"));
+          }
+        }}
+        onOpenSettings={openSettingsModal}
       />
 
       <ComposeModal

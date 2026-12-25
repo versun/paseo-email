@@ -1,20 +1,28 @@
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import type {
-  AccountPublic,
-  AttachmentMeta,
-  CustomFolderCount,
-  EmailAddress,
-  FolderCounts,
-  FolderId,
-  MessageDetail,
-  MessageSummary,
-  ReceiveProtocol,
-  SecurityMode,
-  SubscribedMailbox,
+import {
+  isValidProviderModel,
+  TriggerGlobalConfigSchema,
+  TriggerRuleSchema,
+  TriggerRunRecordSchema,
+  type AccountPublic,
+  type AttachmentMeta,
+  type CustomFolderCount,
+  type EmailAddress,
+  type FolderCounts,
+  type FolderId,
+  type MessageDetail,
+  type MessageSummary,
+  type ReceiveProtocol,
+  type SecurityMode,
+  type SubscribedMailbox,
+  type TriggerGlobalConfig,
+  type TriggerRule,
+  type TriggerRunRecord,
 } from "../shared/contracts";
+import { pruneTriggerRuns } from "../shared/triggers";
 import { SecretBox } from "./crypto";
 
 export interface StoredAccountRecord {
@@ -77,6 +85,13 @@ interface AccountIndexFile {
   messages: MessageSummary[];
   deletedRemoteUids: string[];
 }
+
+export interface StoredTriggersFile {
+  config: TriggerGlobalConfig;
+  rules: TriggerRule[];
+}
+
+const DEFAULT_TRIGGER_GLOBAL_CONFIG: TriggerGlobalConfig = TriggerGlobalConfigSchema.parse({});
 
 const SAFE_ACCOUNT_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
@@ -142,6 +157,14 @@ export class EmailStorage {
 
   private accountsPath(): string {
     return join(this.dataDir, "accounts.json");
+  }
+
+  private triggersPath(): string {
+    return join(this.dataDir, "triggers.json");
+  }
+
+  private triggerRunsPath(): string {
+    return join(this.dataDir, "trigger-runs.json");
   }
 
   private accountDir(accountId: string): string {
@@ -476,11 +499,14 @@ export class EmailStorage {
     }).catch(() => {});
   }
 
-  async computeCountsAndAccounts(): Promise<{
+  async computeCountsAndAccounts(options?: {
+    excludedInboxUnreadKeys?: ReadonlySet<string>;
+  }): Promise<{
     accounts: AccountPublic[];
     counts: FolderCounts;
     lastSyncAt: string | null;
   }> {
+    const excludedInboxUnreadKeys = options?.excludedInboxUnreadKeys;
     const storedAccounts = await this.listStoredAccounts();
     const counts: FolderCounts = {
       inboxUnread: 0,
@@ -531,7 +557,7 @@ export class EmailStorage {
         if (msg.folder === "inbox") {
           counts.inboxTotal += 1;
           accCounts.inboxTotal += 1;
-          if (!msg.read) {
+          if (!msg.read && !excludedInboxUnreadKeys?.has(`${acc.id}\0${msg.id}`)) {
             counts.inboxUnread += 1;
             accCounts.inboxUnread += 1;
           }
@@ -699,9 +725,7 @@ export class EmailStorage {
   ): Promise<{ messages: MessageSummary[]; total: number }> {
     const accounts = await this.listStoredAccounts();
     const allowedSet =
-      params.allowedAccountIds && params.allowedAccountIds.length > 0
-        ? new Set(params.allowedAccountIds)
-        : null;
+      params.allowedAccountIds !== undefined ? new Set(params.allowedAccountIds) : null;
 
     const targetAccounts = accounts.filter((acc) => {
       if (allowedSet && !allowedSet.has(acc.id)) return false;
@@ -822,5 +846,99 @@ export class EmailStorage {
       ...summary,
       ...body,
     };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Trigger rules & run history storage
+  // ---------------------------------------------------------------------------
+
+  async ensureTriggerCwd(): Promise<string> {
+    const hash = createHash("sha256").update(resolve(this.dataDir), "utf8").digest("hex").slice(0, 12);
+    const dir = join(tmpdir(), `paseo-email-trigger-${hash}`);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+
+  async ensureTriggerAttachmentsDir(): Promise<string> {
+    const base = await this.ensureTriggerCwd();
+    const dir = join(base, "attachments");
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+
+  async loadTriggersStore(): Promise<StoredTriggersFile> {
+    try {
+      const raw = await readFile(this.triggersPath(), "utf8");
+      const parsed = JSON.parse(raw) as Partial<StoredTriggersFile>;
+      const rawConfig =
+        parsed.config && typeof parsed.config === "object" && !Array.isArray(parsed.config)
+          ? { ...(parsed.config as Record<string, unknown>) }
+          : {};
+      if (
+        typeof rawConfig.defaultProviderModel === "string" &&
+        !isValidProviderModel(rawConfig.defaultProviderModel)
+      ) {
+        rawConfig.defaultProviderModel = "";
+      }
+      const configRes = TriggerGlobalConfigSchema.safeParse(rawConfig);
+      const config = configRes.success ? configRes.data : { ...DEFAULT_TRIGGER_GLOBAL_CONFIG };
+      const rules: TriggerRule[] = [];
+      if (Array.isArray(parsed.rules)) {
+        for (const item of parsed.rules) {
+          const ruleRes = TriggerRuleSchema.safeParse(item);
+          if (ruleRes.success) {
+            rules.push(ruleRes.data);
+          }
+        }
+      }
+      return { config, rules };
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") {
+        return { config: { ...DEFAULT_TRIGGER_GLOBAL_CONFIG }, rules: [] };
+      }
+      throw error;
+    }
+  }
+
+  async mutateTriggersStore<T>(
+    mutator: (store: StoredTriggersFile) => Promise<T> | T,
+  ): Promise<T> {
+    return this.withLock("triggers", async () => {
+      const store = await this.loadTriggersStore();
+      const result = await mutator(store);
+      await atomicWriteFile(this.triggersPath(), JSON.stringify(store, null, 2), 0o600);
+      return result;
+    });
+  }
+
+  async loadTriggerRuns(): Promise<TriggerRunRecord[]> {
+    try {
+      const raw = await readFile(this.triggerRunsPath(), "utf8");
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const runs: TriggerRunRecord[] = [];
+      for (const item of parsed) {
+        const res = TriggerRunRecordSchema.safeParse(item);
+        if (res.success) {
+          runs.push(res.data);
+        }
+      }
+      return pruneTriggerRuns(runs);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return [];
+      throw error;
+    }
+  }
+
+  async mutateTriggerRuns<T>(
+    mutator: (runs: TriggerRunRecord[]) => Promise<T> | T,
+  ): Promise<T> {
+    return this.withLock("trigger-runs", async () => {
+      const runs = await this.loadTriggerRuns();
+      const result = await mutator(runs);
+      const pruned = pruneTriggerRuns(runs);
+      await atomicWriteFile(this.triggerRunsPath(), JSON.stringify(pruned, null, 2), 0o600);
+      return result;
+    });
   }
 }

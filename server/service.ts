@@ -19,6 +19,7 @@ import type {
   RemoteOpKind,
   SecurityMode,
   StoredFolder,
+  TriggerFlagChange,
 } from "../shared/contracts";
 import {
   buildExportFilename,
@@ -131,7 +132,7 @@ export function resolveOutgoingFrom(
 }
 
 export type EmailEvent = {
-  type: "updated" | "syncStart" | "syncEnd" | "newMail" | "remoteOpFailed";
+  type: "updated" | "syncStart" | "syncEnd" | "newMail" | "remoteOpFailed" | "triggersUpdated";
   accountId?: string;
   unreadCount?: number;
   op?: RemoteOpKind;
@@ -142,7 +143,66 @@ export type EmailEvent = {
   error?: string;
 };
 
+export interface EmailEventOrigin {
+  source: "sync_receive" | "local_ui" | "agent_tool" | "remote_sync";
+  triggerRunId?: string;
+  triggerRuleId?: string;
+  cascadeDepth?: number;
+}
+
+export type EmailDomainEvent =
+  | {
+      type: "on_receive_batch";
+      accountId: string;
+      messages: MessageSummary[];
+      origin: EmailEventOrigin;
+    }
+  | {
+      type: "on_sent";
+      message: MessageSummary;
+      origin: EmailEventOrigin;
+    }
+  | {
+      type: "on_move";
+      before: MessageSummary;
+      after: MessageSummary;
+      origin: EmailEventOrigin;
+    }
+  | {
+      type: "on_flag_change";
+      before: MessageSummary;
+      after: MessageSummary;
+      flagChanges: Exclude<TriggerFlagChange, "any">[];
+      origin: EmailEventOrigin;
+    };
+
 type EventListener = (event: EmailEvent) => void;
+type DomainEventListener = (event: EmailDomainEvent) => void;
+
+export interface ReceiveAutomationCoordinator {
+  claimReceiveBatch(input: {
+    accountId: string;
+    accountName: string;
+    messages: MessageSummary[];
+    shouldNotify: boolean;
+  }): Promise<ReadonlySet<string>>;
+  getPendingTriageKeys(): ReadonlySet<string>;
+  observeLocalUiMutation(accountId: string, messageId: string): void;
+}
+
+function computeFlagChanges(
+  before: Pick<MessageSummary, "read" | "starred">,
+  after: Pick<MessageSummary, "read" | "starred">,
+): Exclude<TriggerFlagChange, "any">[] {
+  const changes: Exclude<TriggerFlagChange, "any">[] = [];
+  if (before.read !== after.read) {
+    changes.push(after.read ? "read" : "unread");
+  }
+  if (before.starred !== after.starred) {
+    changes.push(after.starred ? "starred" : "unstarred");
+  }
+  return changes;
+}
 
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message || String(err);
@@ -406,10 +466,12 @@ export class EmailService {
   private readonly imapOps: ImapOperations;
   private readonly customImapOps: Partial<ImapOperations>;
   private readonly listeners = new Set<EventListener>();
+  private readonly domainListeners = new Set<DomainEventListener>();
   private readonly syncingPromises = new Map<
     string,
-    Promise<{ newCount: number; error?: string; deleted?: boolean }>
+    Promise<{ newCount: number; immediateNewCount: number; error?: string; deleted?: boolean }>
   >();
+  private receiveAutomationCoordinator: ReceiveAutomationCoordinator | null = null;
   private readonly pendingImapMovesByAccount = new Map<string, Set<Promise<void>>>();
   private readonly pendingImapMovesByMessage = new Map<string, Set<Promise<void>>>();
   private readonly pendingMessageUpdates = new Map<string, Promise<void>>();
@@ -704,7 +766,7 @@ export class EmailService {
       (a) => a.id === input.accountId,
     );
     if (!accountExists || this.disposed) return;
-    const { counts } = await this.storage.computeCountsAndAccounts();
+    const { counts } = await this.computeEffectiveCountsAndAccounts();
     if (this.disposed) return;
     this.emit({
       type: "remoteOpFailed",
@@ -1454,7 +1516,7 @@ export class EmailService {
       unconfirmedWrongFolderIds.length > 0 ||
       (remoteResult.deletedCount > 0 && op.stagedIds.length === 0)
     ) {
-      const { counts } = await this.storage.computeCountsAndAccounts();
+      const { counts } = await this.computeEffectiveCountsAndAccounts();
       if (this.isQueueCancelled(account.id, q)) return;
       this.emit({
         type: "updated",
@@ -1671,6 +1733,7 @@ export class EmailService {
       this.resolveIdleWaiters(q, true);
     }
     this.listeners.clear();
+    this.domainListeners.clear();
   }
 
   subscribe(listener: EventListener): () => void {
@@ -1678,6 +1741,17 @@ export class EmailService {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  onDomainEvent(listener: DomainEventListener): () => void {
+    this.domainListeners.add(listener);
+    return () => {
+      this.domainListeners.delete(listener);
+    };
+  }
+
+  emitTriggersUpdated(): void {
+    this.emit({ type: "triggersUpdated" });
   }
 
   private emit(event: EmailEvent) {
@@ -1690,8 +1764,89 @@ export class EmailService {
     }
   }
 
+  private emitDomainEvent(event: EmailDomainEvent) {
+    if (this.disposed) return;
+    for (const listener of this.domainListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Ignore individual domain listener failures
+      }
+    }
+  }
+
+  setReceiveAutomationCoordinator(coordinator: ReceiveAutomationCoordinator | null): void {
+    this.receiveAutomationCoordinator = coordinator;
+  }
+
+  private computeEffectiveCountsAndAccounts() {
+    const excludedInboxUnreadKeys = this.receiveAutomationCoordinator?.getPendingTriageKeys();
+    return this.storage.computeCountsAndAccounts(
+      excludedInboxUnreadKeys && excludedInboxUnreadKeys.size > 0
+        ? { excludedInboxUnreadKeys }
+        : undefined,
+    );
+  }
+
+  async emitInboxStateUpdated(options?: {
+    accountId?: string;
+    isNewMail?: boolean;
+  }): Promise<void> {
+    if (this.disposed) return;
+    const { counts } = await this.computeEffectiveCountsAndAccounts();
+    if (this.disposed) return;
+    this.emit({
+      type: options?.isNewMail ? "newMail" : "updated",
+      ...(options?.accountId ? { accountId: options.accountId } : {}),
+      unreadCount: counts.inboxUnread,
+    });
+  }
+
+  async sendNewMailNotification(input: {
+    accountId: string;
+    accountName: string;
+    messages: readonly MessageSummary[];
+    actionHintsByMessageId?: ReadonlyMap<string, readonly string[]>;
+  }): Promise<void> {
+    if (this.disposed || !this.notifyNewMail || !this.notifications || input.messages.length === 0) {
+      return;
+    }
+    const sorted = [...input.messages].sort(
+      (a, b) => (Date.parse(b.date) || 0) - (Date.parse(a.date) || 0),
+    );
+    const newest = sorted[0];
+    const newestHints = input.actionHintsByMessageId?.get(newest.id);
+    const hintText = newestHints && newestHints.length > 0 ? newestHints.join("; ") : "";
+
+    let title: string;
+    let body: string;
+    if (sorted.length === 1) {
+      const baseTitle = formatAddressShort(newest.from);
+      title = newest.starred && hintText ? `★ ${baseTitle}` : baseTitle;
+      const baseSubject = newest.subject || newest.snippet || "(No subject)";
+      body = hintText ? `${baseSubject} — ${hintText}` : baseSubject;
+    } else {
+      title = `${input.accountName} (${sorted.length})`;
+      const baseSubject = newest.subject || newest.snippet || "";
+      body = hintText ? (baseSubject ? `${baseSubject} — ${hintText}` : hintText) : baseSubject;
+    }
+
+    await this.notifications
+      .send({
+        title: title.slice(0, 160),
+        body: body.slice(0, 500),
+        key: `email:${input.accountId}:${newest.id}`,
+        open: {
+          type: "screen",
+          screenId: "email",
+          params: { accountId: input.accountId, messageId: newest.id },
+        },
+      })
+      .catch(() => {});
+  }
+
   async getState() {
-    const { accounts, counts, lastSyncAt } = await this.storage.computeCountsAndAccounts();
+    const { accounts, counts, lastSyncAt } = await this.computeEffectiveCountsAndAccounts();
     return {
       accounts,
       counts,
@@ -1720,8 +1875,7 @@ export class EmailService {
     allowedAccountIds?: readonly string[],
   ): Promise<string> {
     const accounts = await this.storage.listStoredAccounts();
-    const allowedSet =
-      allowedAccountIds && allowedAccountIds.length > 0 ? new Set(allowedAccountIds) : null;
+    const allowedSet = allowedAccountIds !== undefined ? new Set(allowedAccountIds) : null;
     const candidates = allowedSet ? accounts.filter((a) => allowedSet.has(a.id)) : accounts;
 
     const matches: string[] = [];
@@ -1758,9 +1912,7 @@ export class EmailService {
   }> {
     const allAccounts = await this.storage.listStoredAccounts();
     const allowedSet =
-      input.allowedAccountIds && input.allowedAccountIds.length > 0
-        ? new Set(input.allowedAccountIds)
-        : null;
+      input.allowedAccountIds !== undefined ? new Set(input.allowedAccountIds) : null;
     const allowedAccounts = allowedSet
       ? allAccounts.filter((a) => allowedSet.has(a.id))
       : allAccounts;
@@ -2519,6 +2671,7 @@ export class EmailService {
     if (existing && (removedSubscribedPaths.size > 0 || savedRecord.receiveProtocol !== "imap")) {
       await this.waitForPendingImapMoves(id);
       const removedArtifactIds: string[] = [];
+      const removedByMessageId = new Map<string, MessageSummary>();
       await this.storage.mutateAccountIndex(id, (idx) => {
         const remaining: MessageSummary[] = [];
         for (const msg of idx.messages) {
@@ -2560,7 +2713,7 @@ export class EmailService {
       void this.syncAccounts({ accountId: id, notify: false }).catch(() => {});
     }
 
-    const state = await this.storage.computeCountsAndAccounts();
+    const state = await this.computeEffectiveCountsAndAccounts();
     const saved = state.accounts.find((a) => a.id === id);
     if (!saved) {
       throw new Error("Failed to read saved account");
@@ -2597,6 +2750,7 @@ export class EmailService {
 
     let synced = 0;
     let totalNew = 0;
+    let immediateNewTotal = 0;
     const errors: Array<{ accountId: string; error: string }> = [];
 
     for (const account of targets) {
@@ -2605,9 +2759,14 @@ export class EmailService {
         this.emit({ type: "syncStart", accountId: account.id });
         inFlight = (async () => {
           try {
-            const { newInboxMessages } = await this.syncSingleAccount(account);
+            const {
+              newInboxMessages,
+              newReceivedInboxMessages,
+              remoteMoveEvents,
+              remoteFlagEvents,
+            } = await this.syncSingleAccount(account);
             if (!(await this.storage.accountExists(account.id))) {
-              return { newCount: 0, deleted: true };
+              return { newCount: 0, immediateNewCount: 0, deleted: true };
             }
             const now = new Date().toISOString();
             await this.storage.updateAccountSyncStatus(account.id, {
@@ -2615,46 +2774,76 @@ export class EmailService {
               lastError: null,
             });
 
-            if (
-              options?.notify &&
-              this.notifyNewMail &&
-              newInboxMessages.length > 0 &&
-              this.notifications
-            ) {
-              newInboxMessages.sort(
-                (a, b) => (Date.parse(b.date) || 0) - (Date.parse(a.date) || 0),
-              );
-              const newest = newInboxMessages[0];
-              const title =
-                newInboxMessages.length === 1
-                  ? formatAddressShort(newest.from)
-                  : `${account.name} (${newInboxMessages.length})`;
-              const body =
-                newInboxMessages.length === 1
-                  ? newest.subject || newest.snippet || "(No subject)"
-                  : newest.subject || newest.snippet || "";
-              void this.notifications
-                .send({
-                  title,
-                  body,
-                  key: `email:${account.id}:${newest.id}`,
-                  open: {
-                    type: "screen",
-                    screenId: "email",
-                    params: { accountId: account.id, messageId: newest.id },
-                  },
-                })
-                .catch(() => {});
+            const shouldNotifyAccount = Boolean(
+              options?.notify && this.notifyNewMail && this.notifications,
+            );
+            let claimedIds: ReadonlySet<string> = new Set();
+            if (newReceivedInboxMessages.length > 0) {
+              if (this.receiveAutomationCoordinator) {
+                try {
+                  claimedIds = await this.receiveAutomationCoordinator.claimReceiveBatch({
+                    accountId: account.id,
+                    accountName: account.name,
+                    messages: newReceivedInboxMessages,
+                    shouldNotify: shouldNotifyAccount,
+                  });
+                } catch (err) {
+                  console.error(
+                    "[email-triggers] Failed to claim receive batch:",
+                    errorMessage(err),
+                  );
+                }
+              } else {
+                this.emitDomainEvent({
+                  type: "on_receive_batch",
+                  accountId: account.id,
+                  messages: newReceivedInboxMessages,
+                  origin: { source: "sync_receive" },
+                });
+              }
+            }
+            for (const moveEv of remoteMoveEvents) {
+              this.emitDomainEvent({
+                type: "on_move",
+                before: moveEv.before,
+                after: moveEv.after,
+                origin: { source: "remote_sync" },
+              });
+            }
+            for (const flagEv of remoteFlagEvents) {
+              this.emitDomainEvent({
+                type: "on_flag_change",
+                before: flagEv.before,
+                after: flagEv.after,
+                flagChanges: flagEv.flagChanges,
+                origin: { source: "remote_sync" },
+              });
             }
 
-            return { newCount: newInboxMessages.length };
+            const immediateNotifyMessages =
+              claimedIds.size > 0
+                ? newInboxMessages.filter((m) => !claimedIds.has(m.id))
+                : newInboxMessages;
+
+            if (shouldNotifyAccount && immediateNotifyMessages.length > 0) {
+              void this.sendNewMailNotification({
+                accountId: account.id,
+                accountName: account.name,
+                messages: immediateNotifyMessages,
+              });
+            }
+
+            return {
+              newCount: newInboxMessages.length,
+              immediateNewCount: immediateNotifyMessages.length,
+            };
           } catch (err) {
             if (!(await this.storage.accountExists(account.id))) {
-              return { newCount: 0, deleted: true };
+              return { newCount: 0, immediateNewCount: 0, deleted: true };
             }
             const msg = errorMessage(err);
             await this.storage.updateAccountSyncStatus(account.id, { lastError: msg });
-            return { newCount: 0, error: msg };
+            return { newCount: 0, immediateNewCount: 0, error: msg };
           } finally {
             this.syncingPromises.delete(account.id);
             this.emit({ type: "syncEnd", accountId: account.id });
@@ -2672,27 +2861,47 @@ export class EmailService {
       } else {
         synced += 1;
         totalNew += outcome.newCount;
+        immediateNewTotal += outcome.immediateNewCount;
       }
     }
 
-    const { counts } = await this.storage.computeCountsAndAccounts();
+    const { counts } = await this.computeEffectiveCountsAndAccounts();
     this.emit({
-      type: totalNew > 0 ? "newMail" : "updated",
+      type: immediateNewTotal > 0 ? "newMail" : "updated",
       unreadCount: counts.inboxUnread,
     });
 
     return { synced, newCount: totalNew, errors };
   }
 
-  private async syncSingleAccount(
-    account: DecryptedAccount,
-  ): Promise<{ newInboxMessages: MessageSummary[] }> {
+  private async syncSingleAccount(account: DecryptedAccount): Promise<{
+    newInboxMessages: MessageSummary[];
+    newReceivedInboxMessages: MessageSummary[];
+    remoteMoveEvents: Array<{ before: MessageSummary; after: MessageSummary }>;
+    remoteFlagEvents: Array<{
+      before: MessageSummary;
+      after: MessageSummary;
+      flagChanges: Exclude<TriggerFlagChange, "any">[];
+    }>;
+  }> {
     if (!(await this.storage.accountExists(account.id))) {
-      return { newInboxMessages: [] };
+      return {
+        newInboxMessages: [],
+        newReceivedInboxMessages: [],
+        remoteMoveEvents: [],
+        remoteFlagEvents: [],
+      };
     }
     const existingIndex = await this.storage.loadAccountIndex(account.id);
     const isFirstSync = account.lastSyncAt === null;
     const newInboxMessages: MessageSummary[] = [];
+    const newReceivedInboxMessages: MessageSummary[] = [];
+    const remoteMoveEvents: Array<{ before: MessageSummary; after: MessageSummary }> = [];
+    const remoteFlagEvents: Array<{
+      before: MessageSummary;
+      after: MessageSummary;
+      flagChanges: Exclude<TriggerFlagChange, "any">[];
+    }> = [];
 
     if (account.receiveProtocol === "pop3") {
       const knownUids = new Set<string>([
@@ -2753,7 +2962,12 @@ export class EmailService {
       }
 
       if (!(await this.storage.accountExists(account.id))) {
-        return { newInboxMessages: [] };
+        return {
+          newInboxMessages: [],
+          newReceivedInboxMessages: [],
+          remoteMoveEvents: [],
+          remoteFlagEvents: [],
+        };
       }
 
       for (const item of downloaded) {
@@ -2785,13 +2999,19 @@ export class EmailService {
               existingIds.add(item.summary.id);
               if (!isFirstSync) {
                 newInboxMessages.push(item.summary);
+                newReceivedInboxMessages.push(item.summary);
               }
             }
           }
         });
       }
 
-      return { newInboxMessages };
+      return {
+        newInboxMessages,
+        newReceivedInboxMessages,
+        remoteMoveEvents,
+        remoteFlagEvents,
+      };
     }
 
     // IMAP sync
@@ -2846,7 +3066,12 @@ export class EmailService {
       const latestAccounts = await this.storage.listStoredAccounts();
       const latestAccount = latestAccounts.find((a) => a.id === account.id);
       if (!latestAccount) {
-        return { newInboxMessages: [] };
+        return {
+          newInboxMessages: [],
+          newReceivedInboxMessages: [],
+          remoteMoveEvents: [],
+          remoteFlagEvents: [],
+        };
       }
       const activeSubscribedPaths = new Set(
         latestAccount.receiveProtocol === "imap"
@@ -2882,6 +3107,7 @@ export class EmailService {
       }
 
       const removedArtifactIds: string[] = [];
+      const removedByMessageId = new Map<string, MessageSummary>();
 
       const isMessageProtected = (msgId: string): boolean =>
         accountQueue.trackers.has(msgId) || accountQueue.activeSyncDirtyIds.has(msgId);
@@ -2921,6 +3147,9 @@ export class EmailService {
               !win.presentSet.has(msg.remoteUid)
             ) {
               removedArtifactIds.push(msg.id);
+              if (!isFirstSync && msg.messageId) {
+                removedByMessageId.set(msg.messageId, { ...msg });
+              }
               continue;
             }
             // If a previously custom-subscribed mailbox (e.g. Drafts) is now mapped to a
@@ -2946,8 +3175,19 @@ export class EmailService {
             const upd = updateMap.get(encodeScopedUid(msg.remoteMailbox, msg.remoteUid));
             if (upd) {
               if (!isMessageProtected(msg.id)) {
+                const beforeSnap: MessageSummary = { ...msg };
                 msg.read = upd.read;
                 msg.starred = upd.starred;
+                if (!isFirstSync) {
+                  const flagChanges = computeFlagChanges(beforeSnap, msg);
+                  if (flagChanges.length > 0) {
+                    remoteFlagEvents.push({
+                      before: beforeSnap,
+                      after: { ...msg },
+                      flagChanges,
+                    });
+                  }
+                }
               }
               if (upd.size !== undefined) {
                 msg.size = upd.size;
@@ -3012,12 +3252,28 @@ export class EmailService {
           idx.messages.push(item.summary);
           existingIds.add(item.summary.id);
 
-          if (
+          const remotelyMovedFrom =
+            !isFirstSync && !replacedLocalCopy && item.summary.messageId
+              ? removedByMessageId.get(item.summary.messageId)
+              : undefined;
+          const isRemoteMove = Boolean(
+            remotelyMovedFrom &&
+              (remotelyMovedFrom.folder !== item.summary.folder ||
+                (item.summary.folder === "custom" &&
+                  remotelyMovedFrom.remoteMailbox !== item.summary.remoteMailbox)),
+          );
+          if (isRemoteMove && remotelyMovedFrom) {
+            remoteMoveEvents.push({
+              before: remotelyMovedFrom,
+              after: { ...item.summary },
+            });
+          } else if (
             !isFirstSync &&
             !replacedLocalCopy &&
             item.summary.folder === "inbox" &&
             !item.summary.read
           ) {
+            newReceivedInboxMessages.push(item.summary);
             newInboxMessages.push(item.summary);
           }
         }
@@ -3037,7 +3293,12 @@ export class EmailService {
         await this.storage.pruneSubscribedMailboxes(account.id, mappedSystemPathsToPrune);
       }
 
-      return { newInboxMessages };
+      return {
+        newInboxMessages,
+        newReceivedInboxMessages,
+        remoteMoveEvents,
+        remoteFlagEvents,
+      };
     } finally {
       accountQueue.activeSyncRuns = Math.max(0, accountQueue.activeSyncRuns - 1);
       if (accountQueue.activeSyncRuns === 0) {
@@ -3098,10 +3359,15 @@ export class EmailService {
     folder?: StoredFolder;
     targetMailbox?: string;
     optimistic?: boolean;
+    origin?: EmailEventOrigin;
   }): Promise<MessageSummary> {
     if (input.optimistic) {
       return this.updateMessageOptimistic(input);
     }
+
+    const origin: EmailEventOrigin = input.origin ?? { source: "local_ui" };
+    let beforeForEvent: MessageSummary | null = null;
+    let folderDidChange = false;
 
     const targetSummary = await this.withMessageUpdateLock(
       input.accountId,
@@ -3136,6 +3402,7 @@ export class EmailService {
           throw new Error("Message not found");
         }
 
+        beforeForEvent = { ...existingMsg };
         const previousMailbox = existingMsg.remoteMailbox;
         const remoteUid = existingMsg.remoteUid;
         const folderChanged =
@@ -3144,6 +3411,7 @@ export class EmailService {
             existingMsg.folder === input.folder &&
             (input.folder !== "custom" || existingMsg.remoteMailbox === normalizedTargetMailbox)
           );
+        folderDidChange = folderChanged;
 
         const needsImapAccount = Boolean(
           previousMailbox &&
@@ -3335,8 +3603,33 @@ export class EmailService {
       },
     );
 
-    const { counts } = await this.storage.computeCountsAndAccounts();
+    if (origin.source === "local_ui") {
+      this.receiveAutomationCoordinator?.observeLocalUiMutation(input.accountId, input.id);
+    }
+
+    const { counts } = await this.computeEffectiveCountsAndAccounts();
     this.emit({ type: "updated", accountId: input.accountId, unreadCount: counts.inboxUnread });
+    if (beforeForEvent) {
+      const beforeSnap: MessageSummary = beforeForEvent;
+      if (folderDidChange) {
+        this.emitDomainEvent({
+          type: "on_move",
+          before: beforeSnap,
+          after: targetSummary,
+          origin,
+        });
+      }
+      const flagChanges = computeFlagChanges(beforeSnap, targetSummary);
+      if (flagChanges.length > 0) {
+        this.emitDomainEvent({
+          type: "on_flag_change",
+          before: beforeSnap,
+          after: targetSummary,
+          flagChanges,
+          origin,
+        });
+      }
+    }
     return targetSummary;
   }
 
@@ -3347,7 +3640,9 @@ export class EmailService {
     starred?: boolean;
     folder?: StoredFolder;
     targetMailbox?: string;
+    origin?: EmailEventOrigin;
   }): Promise<MessageSummary> {
+    const origin: EmailEventOrigin = input.origin ?? { source: "local_ui" };
     const normalizedTargetMailbox = input.targetMailbox?.trim() || undefined;
     const storedAccount = (await this.storage.listStoredAccounts()).find(
       (a) => a.id === input.accountId,
@@ -3359,14 +3654,16 @@ export class EmailService {
       this.validateFolderTransition(storedAccount, input.folder, normalizedTargetMailbox);
     }
 
-    const { summary, changed } = await this.withMessageUpdateLock(
+    const { summary, changed, beforeForEvent, folderDidChange } = await this.withMessageUpdateLock(
       input.accountId,
       input.id,
       async () => {
         await this.waitForNonOptimisticImapMoves(input.accountId, [input.id]);
         const isImapAccount = storedAccount.receiveProtocol === "imap";
         let resultSummary: MessageSummary | undefined;
+        let beforeSnap: MessageSummary | null = null;
         let didChange = false;
+        let didMove = false;
         let opToEnqueue: QueuedRemoteOp | null = null;
 
         await this.storage.mutateAccountIndex(input.accountId, (idx) => {
@@ -3390,7 +3687,9 @@ export class EmailService {
           }
 
           const beforeSnapshot: MessageSummary = { ...msg };
+          beforeSnap = beforeSnapshot;
           didChange = true;
+          didMove = folderChanged;
 
           if (readChanged && input.read !== undefined) {
             msg.read = input.read;
@@ -3495,13 +3794,41 @@ export class EmailService {
         if (opToEnqueue) {
           this.enqueueAccountRemoteOp(input.accountId, opToEnqueue);
         }
-        return { summary: resultSummary, changed: didChange };
+        return {
+          summary: resultSummary,
+          changed: didChange,
+          beforeForEvent: beforeSnap as MessageSummary | null,
+          folderDidChange: didMove,
+        };
       },
     );
 
     if (changed) {
-      const { counts } = await this.storage.computeCountsAndAccounts();
+      if (origin.source === "local_ui") {
+        this.receiveAutomationCoordinator?.observeLocalUiMutation(input.accountId, input.id);
+      }
+      const { counts } = await this.computeEffectiveCountsAndAccounts();
       this.emit({ type: "updated", accountId: input.accountId, unreadCount: counts.inboxUnread });
+      if (beforeForEvent) {
+        if (folderDidChange) {
+          this.emitDomainEvent({
+            type: "on_move",
+            before: beforeForEvent,
+            after: summary,
+            origin,
+          });
+        }
+        const flagChanges = computeFlagChanges(beforeForEvent, summary);
+        if (flagChanges.length > 0) {
+          this.emitDomainEvent({
+            type: "on_flag_change",
+            before: beforeForEvent,
+            after: summary,
+            flagChanges,
+            origin,
+          });
+        }
+      }
     }
     return summary;
   }
@@ -3559,8 +3886,9 @@ export class EmailService {
     });
 
     await this.storage.removeMessageArtifacts(accountId, id);
+    this.receiveAutomationCoordinator?.observeLocalUiMutation(accountId, id);
 
-    const { counts } = await this.storage.computeCountsAndAccounts();
+    const { counts } = await this.computeEffectiveCountsAndAccounts();
     this.emit({ type: "updated", accountId, unreadCount: counts.inboxUnread });
   }
 
@@ -3624,7 +3952,8 @@ export class EmailService {
       }
     });
 
-    const { counts } = await this.storage.computeCountsAndAccounts();
+    this.receiveAutomationCoordinator?.observeLocalUiMutation(accountId, id);
+    const { counts } = await this.computeEffectiveCountsAndAccounts();
     this.emit({ type: "updated", accountId, unreadCount: counts.inboxUnread });
   }
 
@@ -3797,7 +4126,7 @@ export class EmailService {
     }
 
     if (deleted > 0) {
-      const { counts } = await this.storage.computeCountsAndAccounts();
+      const { counts } = await this.computeEffectiveCountsAndAccounts();
       this.emit({
         type: "updated",
         accountId: accountId ?? undefined,
@@ -3875,7 +4204,7 @@ export class EmailService {
     }
 
     if (deleted > 0) {
-      const { counts } = await this.storage.computeCountsAndAccounts();
+      const { counts } = await this.computeEffectiveCountsAndAccounts();
       this.emit({
         type: "updated",
         accountId: accountId ?? undefined,
@@ -3888,7 +4217,7 @@ export class EmailService {
 
   async batchMessages(
     action: BatchMessageAction,
-    options?: { optimistic?: boolean },
+    options?: { optimistic?: boolean; origin?: EmailEventOrigin },
   ): Promise<{
     succeededCount: number;
     failedCount: number;
@@ -3896,6 +4225,7 @@ export class EmailService {
     firstError?: string;
   }> {
     const optimistic = options?.optimistic ?? true;
+    const origin: EmailEventOrigin = options?.origin ?? { source: "local_ui" };
     if (!optimistic) {
       let succeededCount = 0;
       let failedCount = 0;
@@ -3912,6 +4242,7 @@ export class EmailService {
               folder: action.folder,
               targetMailbox: action.targetMailbox,
               optimistic: false,
+              origin,
             });
           } else {
             await this.updateMessage({
@@ -3920,6 +4251,7 @@ export class EmailService {
               read: action.read,
               starred: action.starred,
               optimistic: false,
+              origin,
             });
           }
           succeededCount += 1;
@@ -3960,6 +4292,7 @@ export class EmailService {
     const succeededItems: BatchMessageItem[] = [];
     let firstError: string | undefined;
     const touchedAccountIds: string[] = [];
+    const batchDomainEvents: EmailDomainEvent[] = [];
     const normalizedTargetMailbox =
       action.kind === "move" ? action.targetMailbox?.trim() || undefined : undefined;
 
@@ -4062,6 +4395,12 @@ export class EmailService {
               accountMutated = true;
               succeededCount += 1;
               succeededItems.push({ accountId, id });
+              batchDomainEvents.push({
+                type: "on_move",
+                before: beforeSnapshot,
+                after: { ...msg },
+                origin,
+              });
 
               if (isImapAccount && !id.startsWith("pop3:")) {
                 const q = this.getOrCreateAccountQueue(accountId);
@@ -4099,6 +4438,16 @@ export class EmailService {
             accountMutated = true;
             succeededCount += 1;
             succeededItems.push({ accountId, id });
+            const flagChanges = computeFlagChanges(beforeSnapshot, msg);
+            if (flagChanges.length > 0) {
+              batchDomainEvents.push({
+                type: "on_flag_change",
+                before: beforeSnapshot,
+                after: { ...msg },
+                flagChanges,
+                origin,
+              });
+            }
 
             if (isImapAccount && !id.startsWith("pop3:")) {
               const q = this.getOrCreateAccountQueue(accountId);
@@ -4173,12 +4522,20 @@ export class EmailService {
     }
 
     if (touchedAccountIds.length > 0) {
-      const { counts } = await this.storage.computeCountsAndAccounts();
+      if (origin.source === "local_ui") {
+        for (const item of succeededItems) {
+          this.receiveAutomationCoordinator?.observeLocalUiMutation(item.accountId, item.id);
+        }
+      }
+      const { counts } = await this.computeEffectiveCountsAndAccounts();
       this.emit({
         type: "updated",
         accountId: touchedAccountIds.length === 1 ? touchedAccountIds[0] : undefined,
         unreadCount: counts.inboxUnread,
       });
+      for (const ev of batchDomainEvents) {
+        this.emitDomainEvent(ev);
+      }
     }
 
     return {
@@ -4204,6 +4561,7 @@ export class EmailService {
     draftAccountId?: string;
     draftAttachmentIds?: string[];
     attachments?: OutgoingAttachment[];
+    origin?: EmailEventOrigin;
   }): Promise<MessageSummary> {
     const account = await this.storage.getDecryptedAccount(input.accountId);
     if (!account) {
@@ -4437,6 +4795,11 @@ export class EmailService {
     }
 
     this.emit({ type: "updated", accountId: account.id });
+    this.emitDomainEvent({
+      type: "on_sent",
+      message: summary,
+      origin: input.origin ?? { source: "local_ui" },
+    });
     return summary;
   }
 

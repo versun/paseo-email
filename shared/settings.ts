@@ -1,0 +1,104 @@
+import type {
+  AiPermissionMode,
+  TriggerAction,
+  TriggerEventType,
+  TriggerNotifyPolicy,
+} from "./contracts";
+
+export type SyncPresetMinutes = 5 | 15 | 0;
+
+export const SYNC_PRESET_MINUTES: readonly SyncPresetMinutes[] = [5, 15, 0];
+
+/**
+ * Maps any persisted polling interval (including legacy custom values like 1, 3, 10, 30, 60)
+ * onto the 3 simplified sync presets: Auto (5m), Power Saver (15m), or Manual (0).
+ */
+export function normalizeSyncPreset(minutes: number): SyncPresetMinutes {
+  if (!Number.isFinite(minutes) || minutes <= 0) return 0;
+  if (minutes >= 15) return 15;
+  return 5;
+}
+
+export type AiAccessLevel = "off" | AiPermissionMode;
+
+export const AI_ACCESS_LEVELS: readonly AiAccessLevel[] = [
+  "off",
+  "read_only",
+  "draft_only",
+  "full",
+];
+
+/**
+ * Combines the persisted `aiToolsEnabled` boolean and `aiPermissionMode` enum
+ * into a single 4-state UI selection (eliminating redundant master-switch + mode rows).
+ */
+export function resolveAiAccessLevel(
+  aiToolsEnabled: boolean,
+  aiPermissionMode: AiPermissionMode,
+): AiAccessLevel {
+  if (!aiToolsEnabled) return "off";
+  return aiPermissionMode;
+}
+
+/**
+ * Applies a 4-state AI access selection back onto the v1 backward-compatible
+ * `{ aiToolsEnabled, aiPermissionMode }` pair without losing the previously
+ * configured mode when temporarily turning AI off.
+ */
+export function applyAiAccessLevel(
+  currentPermissionMode: AiPermissionMode,
+  nextLevel: AiAccessLevel,
+): { aiToolsEnabled: boolean; aiPermissionMode: AiPermissionMode } {
+  if (nextLevel === "off") {
+    return {
+      aiToolsEnabled: false,
+      aiPermissionMode: currentPermissionMode,
+    };
+  }
+  return {
+    aiToolsEnabled: true,
+    aiPermissionMode: nextLevel,
+  };
+}
+
+export type TriggerTemplateId = "spam_triage" | "important_alert" | "draft_reply" | "custom";
+
+export interface TriggerTemplateSpec {
+  readonly id: TriggerTemplateId;
+  readonly event: TriggerEventType;
+  readonly allowedActions: readonly TriggerAction[];
+  readonly notifyPolicy: TriggerNotifyPolicy;
+}
+
+export const TRIGGER_RULE_TEMPLATES: readonly TriggerTemplateSpec[] = [
+  {
+    id: "spam_triage",
+    event: "on_receive",
+    allowedActions: ["move", "flag"],
+    notifyPolicy: "on_error",
+  },
+  {
+    id: "important_alert",
+    event: "on_receive",
+    allowedActions: ["flag"],
+    notifyPolicy: "on_action",
+  },
+  {
+    id: "draft_reply",
+    event: "on_receive",
+    allowedActions: ["save_draft", "flag"],
+    notifyPolicy: "on_action",
+  },
+  {
+    id: "custom",
+    event: "on_receive",
+    allowedActions: ["move", "flag", "save_draft"],
+    notifyPolicy: "on_error",
+  },
+];
+
+export function defaultActionsForAiMode(mode: AiPermissionMode): TriggerAction[] {
+  if (mode === "read_only") return [];
+  if (mode === "full") return ["move", "flag", "save_draft", "send", "reply", "forward"];
+  return ["move", "flag", "save_draft"];
+}
