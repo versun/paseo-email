@@ -618,11 +618,38 @@ export const DEFAULT_SAFE_TRIGGER_ACTIONS: readonly TriggerAction[] = [
   "save_draft",
 ];
 
+export const TriggerKeywordFieldSchema = z.enum([
+  "from",
+  "subject",
+  "body",
+  "subject_or_body",
+]);
+export type TriggerKeywordField = z.infer<typeof TriggerKeywordFieldSchema>;
+
+export const TriggerKeywordOperatorSchema = z.enum([
+  "contains_any",
+  "contains_all",
+  "excludes_any",
+]);
+export type TriggerKeywordOperator = z.infer<typeof TriggerKeywordOperatorSchema>;
+
+export const TriggerKeywordLogicSchema = z.enum(["all", "any"]);
+export type TriggerKeywordLogic = z.infer<typeof TriggerKeywordLogicSchema>;
+
+export const TriggerKeywordConditionSchema = z.object({
+  field: TriggerKeywordFieldSchema,
+  operator: TriggerKeywordOperatorSchema.default("contains_any"),
+  keywords: z.array(z.string().trim().min(1).max(200)).max(50).default([]),
+});
+export type TriggerKeywordCondition = z.infer<typeof TriggerKeywordConditionSchema>;
+
 export const TriggerFilterSchema = z.object({
   accountIds: z.array(SafeAccountIdSchema).default([]),
   folder: StoredFolderSchema.optional(),
   targetMailbox: z.string().trim().min(1).max(256).optional(),
   flagChange: TriggerFlagChangeSchema.optional(),
+  keywordLogic: TriggerKeywordLogicSchema.optional(),
+  keywordConditions: z.array(TriggerKeywordConditionSchema).max(20).optional(),
   fromContains: z.string().trim().max(200).optional(),
   subjectContains: z.string().trim().max(200).optional(),
 });

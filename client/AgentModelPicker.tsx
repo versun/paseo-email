@@ -62,7 +62,7 @@ export interface OverlayHostHandle {
   hasOverlay(): boolean;
 }
 
-interface InlineSelectOption {
+export interface InlineSelectOption {
   value: string;
   label: string;
 }
@@ -314,7 +314,7 @@ function AnchoredDropdownMenu({
   );
 }
 
-function InlineSelect({
+export function InlineSelect({
   label,
   inlineLabel,
   value,
