@@ -112,6 +112,58 @@ function formatRunTime(iso: string): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+interface RuleEnableSwitchProps {
+  value: boolean;
+  disabled?: boolean;
+  accessibilityLabel: string;
+  accessibilityHint?: string;
+  theme: PluginHostProps["theme"];
+  onValueChange: (next: boolean) => void;
+}
+
+function RuleEnableSwitch({
+  value,
+  disabled = false,
+  accessibilityLabel,
+  accessibilityHint,
+  theme,
+  onValueChange,
+}: RuleEnableSwitchProps) {
+  return (
+    <Pressable
+      accessibilityRole="switch"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityHint={accessibilityHint}
+      accessibilityState={{ checked: value, disabled }}
+      disabled={disabled}
+      hitSlop={6}
+      onPress={() => {
+        if (!disabled) onValueChange(!value);
+      }}
+      style={({ pressed }) => [
+        styles.ruleSwitchTrack,
+        {
+          backgroundColor: value ? theme.colors.accent : theme.colors.surface2,
+          borderColor: value ? theme.colors.accent : theme.colors.border,
+          alignItems: value ? "flex-end" : "flex-start",
+          opacity: disabled ? 0.5 : pressed ? 0.85 : 1,
+        },
+      ]}
+    >
+      <View
+        style={[
+          styles.ruleSwitchThumb,
+          {
+            backgroundColor: value
+              ? theme.colors.accentForeground
+              : theme.colors.foregroundMuted,
+          },
+        ]}
+      />
+    </Pressable>
+  );
+}
+
 export function AutomationsModal({
   open,
   onOpenChange,
@@ -351,11 +403,11 @@ function AutomationsWorkbench({
   });
 
   const toggleRuleMutation = useMutation({
-    mutationFn: (rule: TriggerRule) =>
+    mutationFn: ({ rule, enabled }: { rule: TriggerRule; enabled: boolean }) =>
       saveRuleRpc({
         id: rule.id,
         name: rule.name,
-        enabled: !rule.enabled,
+        enabled,
         event: rule.event,
         includeRemoteSync: rule.includeRemoteSync,
         filter: rule.filter,
@@ -366,7 +418,7 @@ function AutomationsWorkbench({
         autoArchive: rule.autoArchive,
         targetAgentId: rule.targetAgentId,
         providerModel:
-          rule.enabled && rule.providerModel && !isValidProviderModel(rule.providerModel)
+          !enabled && rule.providerModel && !isValidProviderModel(rule.providerModel)
             ? undefined
             : rule.providerModel,
         agentProvider: rule.agentProvider,
@@ -379,10 +431,27 @@ function AutomationsWorkbench({
         notifyPolicy: rule.notifyPolicy,
         timeoutSeconds: rule.timeoutSeconds,
       }),
+    onMutate: async ({ rule, enabled }) => {
+      await queryClient.cancelQueries({ queryKey: TRIGGERS_QUERY_KEY });
+      const previous = queryClient.getQueryData<NonNullable<typeof data>>(TRIGGERS_QUERY_KEY);
+      queryClient.setQueryData<NonNullable<typeof data>>(TRIGGERS_QUERY_KEY, (current) => {
+        if (!current) return current;
+        return {
+          ...current,
+          rules: current.rules.map((item) =>
+            item.id === rule.id ? { ...item, enabled } : item,
+          ),
+        };
+      });
+      return { previous };
+    },
     onSuccess: () => {
       invalidateTriggers();
     },
-    onError: (err) => {
+    onError: (err, _variables, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(TRIGGERS_QUERY_KEY, context.previous);
+      }
       toast.error(err instanceof Error ? err.message : t("settings.saveError"));
     },
   });
@@ -945,6 +1014,16 @@ function AutomationsWorkbench({
                           >
                             {rule.name}
                           </Text>
+                          <RuleEnableSwitch
+                            accessibilityLabel={`${rule.name}: ${t("triggers.ruleEnabledLabel")}`}
+                            accessibilityHint={t("triggers.ruleEnabledHint")}
+                            disabled={toggleRuleMutation.isPending}
+                            theme={theme}
+                            value={rule.enabled}
+                            onValueChange={(next) =>
+                              toggleRuleMutation.mutate({ rule, enabled: next })
+                            }
+                          />
                         </View>
 
                         <View style={styles.badgeWrap}>
@@ -1079,33 +1158,6 @@ function AutomationsWorkbench({
                     </View>
 
                     <View style={styles.ruleActionsRow}>
-                      <Pressable
-                        accessibilityRole="button"
-                        disabled={toggleRuleMutation.isPending}
-                        onPress={() => toggleRuleMutation.mutate(rule)}
-                        style={[
-                          styles.miniBtn,
-                          {
-                            backgroundColor: rule.enabled
-                              ? theme.colors.accent
-                              : theme.colors.surface1,
-                            borderColor: rule.enabled ? theme.colors.accent : theme.colors.border,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={{
-                            color: rule.enabled
-                              ? theme.colors.accentForeground
-                              : theme.colors.foreground,
-                            fontSize: 11,
-                            fontWeight: "600",
-                          }}
-                        >
-                          {rule.enabled ? t("triggers.ruleEnabledLabel") : t("privacy.statusOff")}
-                        </Text>
-                      </Pressable>
-
                       {rules.length > 1 ? (
                         <>
                           <Pressable
@@ -1689,6 +1741,7 @@ function AutomationRuleEditorView({
     initialTemplateId ?? "custom",
   );
   const [name, setName] = useState(initialRule?.name ?? seed?.name ?? "");
+  const [enabled, setEnabled] = useState(initialRule?.enabled ?? true);
   const [event, setEvent] = useState<TriggerEventType>(
     initialRule?.event ?? seed?.event ?? "on_receive",
   );
@@ -1874,7 +1927,7 @@ function AutomationRuleEditorView({
     onSave({
       ...(initialRule ? { id: initialRule.id } : {}),
       name: name.trim(),
-      enabled: initialRule?.enabled ?? true,
+      enabled,
       event,
       includeRemoteSync:
         event === "on_move" || event === "on_flag_change" ? includeRemoteSync : false,
@@ -2045,6 +2098,14 @@ function AutomationRuleEditorView({
               ]}
             />
           </SettingsRow>
+
+          <SettingsSwitch
+            label={t("triggers.ruleEnabledLabel")}
+            hint={t("triggers.ruleEnabledHint")}
+            value={enabled}
+            disabled={saving}
+            onValueChange={setEnabled}
+          />
 
           <SettingsSelect<TriggerEventType>
             label={t("triggers.eventLabel")}
@@ -2943,6 +3004,21 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     paddingHorizontal: 6,
     paddingVertical: 2,
+  },
+  ruleSwitchTrack: {
+    flexShrink: 0,
+    marginLeft: 8,
+    width: 36,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 1,
+    padding: 2,
+    justifyContent: "center",
+  },
+  ruleSwitchThumb: {
+    width: 14,
+    height: 14,
+    borderRadius: 7,
   },
   ruleActionsRow: {
     flexDirection: "row",

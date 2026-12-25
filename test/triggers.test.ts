@@ -3850,6 +3850,19 @@ test("Issue #8 & #9: provider/model validation, reuse_own permission upgrade, an
   assert.ok(automationsSrc.includes("agentProvider: rule.agentProvider"));
   assert.ok(automationsSrc.includes("agentModel: rule.agentModel"));
   assert.ok(automationsSrc.includes("thinkingOptionId: rule.thinkingOptionId"));
+  assert.ok(
+    automationsSrc.includes('accessibilityRole="switch"'),
+    "Automations rule list must expose a switch control for toggling rule enabled state",
+  );
+  assert.ok(
+    !automationsSrc.includes('t("privacy.statusOff")'),
+    "Automations rule list must not use the old text toggle button for enabled state",
+  );
+  assert.ok(
+    automationsSrc.includes('label={t("triggers.ruleEnabledLabel")}') &&
+      automationsSrc.includes("onValueChange={setEnabled}"),
+    "Automations rule editor must expose a SettingsSwitch for rule enabled state",
+  );
 });
 
 test("Review regressions: existing_agent timeout reload hygiene, awaiting_permission gap persistence, cross-mode lock, reuse_own accountIds invalidation, and legacy config preservation", async () => {
