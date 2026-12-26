@@ -468,8 +468,11 @@ const en = {
     permSendMail: "Send Mail",
     chipExceedsGlobalBadge: "Above global",
     tagOverridesGlobal: "Overrides global",
+    tagLimitedBySession: "Limited by session",
     permissionOverrideWarning:
       "Includes actions beyond global AI permissions ({{actions}}). This rule will automatically override global AI permissions when it runs.",
+    existingAgentPermissionWarning:
+      "Includes actions beyond global AI permissions ({{actions}}). An existing session cannot gain extra email actions—enable them in Email Settings and open a new session, or switch this rule to Single Run, Persistent Memory, or Workspace Full Agent.",
     notifySegAll: "All Activity",
     notifySegError: "Errors Only",
     notifySegSilent: "Silent",
@@ -1151,8 +1154,11 @@ const zhCN: EmailMessages = {
     permSendMail: "发送邮件",
     chipExceedsGlobalBadge: "超全局",
     tagOverridesGlobal: "高于全局权限",
+    tagLimitedBySession: "受已有会话限制",
     permissionOverrideWarning:
       "包含超出全局 AI 权限的操作（{{actions}}）。该规则运行时将自动覆盖全局 AI 权限。",
+    existingAgentPermissionWarning:
+      "包含超出全局 AI 权限的操作（{{actions}}）。已有会话无法动态新增邮件操作权限；请在邮件设置中开启这些权限后新建会话，或将此规则切换为“单次处理”“持续记忆”或“工作区完整 Agent”。",
     notifySegAll: "全部通知",
     notifySegError: "仅报错",
     notifySegSilent: "不通知",

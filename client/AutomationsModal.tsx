@@ -51,44 +51,47 @@ import {
 } from "../shared/contracts";
 import { formatAccountDisplayLabel, formatAccountEmailLabel } from "../shared/format";
 import {
+  describeProviderModelSummary,
+  FALLBACK_THINKING_OPTIONS,
   formatProviderSpec,
+  getModeDisplayLabel,
   normalizeAgentModelFields,
   parseRuleModelSelection,
 } from "../shared/provider-models";
 import {
-  defaultActionsForAiMode,
   TRIGGER_RULE_TEMPLATES,
   type TriggerTemplateId,
 } from "../shared/settings";
 import {
+  countActivePermissionChips,
+  EMAIL_PERMISSION_CHIPS,
+  expandTriggerActions,
+  isPermissionChipActive,
+  isPermissionChipExceedingGlobal,
   mergeKeywordTokens,
   normalizeKeywordConditions,
   parseKeywordTokens,
   resolveEffectiveTriggerActions,
+  resolveGlobalAiAllowedActions,
   resolveTriggerKeywordConditions,
+  summarizeExceedingPermissionChips,
   summarizeTriggerKeywordFilters,
+  togglePermissionChip,
   TRIGGER_MAX_KEYWORD_CONDITIONS,
   TRIGGER_MAX_KEYWORDS_PER_CONDITION,
+  type PermissionChipId,
 } from "../shared/triggers";
 import {
   AgentModelPicker,
   InlineSelect,
   OverlayHost,
+  usePaseoProviderCatalog,
   type InlineSelectOption,
   type OverlayHostHandle,
 } from "./AgentModelPicker";
 import { useEmailTranslation } from "./i18n";
 
 export const TRIGGERS_QUERY_KEY = ["email", "triggers"] as const;
-
-const ALL_TRIGGER_ACTIONS: readonly TriggerAction[] = [
-  "move",
-  "flag",
-  "save_draft",
-  "send",
-  "reply",
-  "forward",
-];
 
 const TEMPLATE_VARS_TEXT = "{{subject}}, {{from}}, {{to}}, {{folder}}, {{event}}";
 
@@ -110,6 +113,7 @@ interface AutomationsModalProps {
   accounts: readonly AccountPublic[];
   aiToolsEnabled: boolean;
   aiPermissionMode: AiPermissionMode;
+  aiAllowedActions?: readonly TriggerAction[];
   aiAllowedAccountIds: readonly string[];
   syncIntervalMinutes?: number;
   onEnableAutoSync?: () => Promise<void> | void;
@@ -193,6 +197,7 @@ export function AutomationsModal({
   accounts,
   aiToolsEnabled,
   aiPermissionMode,
+  aiAllowedActions,
   aiAllowedAccountIds,
   syncIntervalMinutes = 5,
   onEnableAutoSync,
@@ -244,6 +249,7 @@ export function AutomationsModal({
       accounts={accounts}
       aiToolsEnabled={aiToolsEnabled}
       aiPermissionMode={aiPermissionMode}
+      aiAllowedActions={aiAllowedActions}
       aiAllowedAccountIds={aiAllowedAccountIds}
       syncIntervalMinutes={syncIntervalMinutes}
       onEnableAutoSync={onEnableAutoSync}
@@ -312,6 +318,7 @@ interface AutomationsWorkbenchProps {
   accounts: readonly AccountPublic[];
   aiToolsEnabled: boolean;
   aiPermissionMode: AiPermissionMode;
+  aiAllowedActions?: readonly TriggerAction[];
   aiAllowedAccountIds: readonly string[];
   syncIntervalMinutes: number;
   onEnableAutoSync?: () => Promise<void> | void;
@@ -329,6 +336,7 @@ function AutomationsWorkbench({
   accounts,
   aiToolsEnabled,
   aiPermissionMode,
+  aiAllowedActions,
   aiAllowedAccountIds,
   syncIntervalMinutes,
   onEnableAutoSync,
@@ -560,20 +568,18 @@ function AutomationsWorkbench({
     }
   };
 
-  const actionLabel = (action: TriggerAction): string => {
-    switch (action) {
+  const permissionChipLabel = (chipId: PermissionChipId): string => {
+    switch (chipId) {
       case "move":
-        return t("triggers.actionMove");
-      case "flag":
-        return t("triggers.actionFlag");
+        return t("triggers.permMove");
+      case "mark_read":
+        return t("triggers.permMarkRead");
+      case "star":
+        return t("triggers.permStar");
       case "save_draft":
-        return t("triggers.actionSaveDraft");
-      case "send":
-        return t("triggers.actionSend");
-      case "reply":
-        return t("triggers.actionReply");
-      case "forward":
-        return t("triggers.actionForward");
+        return t("triggers.permSaveDraft");
+      case "send_mail":
+        return t("triggers.permSendMail");
     }
   };
 
@@ -766,6 +772,7 @@ function AutomationsWorkbench({
         initialTemplateId={view.mode === "new" ? view.templateId : undefined}
         globalDefaultProviderModel={data?.config.defaultProviderModel ?? ""}
         aiPermissionMode={aiPermissionMode}
+        aiAllowedActions={aiAllowedActions}
         aiAllowedAccountIds={aiAllowedAccountIds}
         syncIntervalMinutes={syncIntervalMinutes}
         onEnableAutoSync={onEnableAutoSync}
@@ -774,7 +781,7 @@ function AutomationsWorkbench({
         workspaces={workspacesQuery.data ?? []}
         agents={agentsQuery.data ?? []}
         saving={saveRuleMutation.isPending}
-        actionLabel={actionLabel}
+        permissionChipLabel={permissionChipLabel}
         templateTitle={templateTitle}
         onCancel={() => onViewChange({ kind: "workbench" })}
         onSave={(input) => saveRuleMutation.mutate(input)}
@@ -988,9 +995,10 @@ function AutomationsWorkbench({
           ) : (
             <View style={styles.listWrap}>
               {rules.map((rule, index) => {
-                const { cappedActions } = resolveEffectiveTriggerActions(
+                const { exceedsGlobalActions } = resolveEffectiveTriggerActions(
                   rule.allowedActions,
                   aiPermissionMode,
+                  aiAllowedActions,
                 );
                 const keywordSummary = summarizeTriggerKeywordFilters(rule.filter);
                 const hasExcludedAccounts = rule.filter.accountIds.some((id) =>
@@ -1197,7 +1205,7 @@ function AutomationsWorkbench({
                               </Text>
                             </View>
                           ) : null}
-                          {cappedActions.length > 0 ? (
+                          {exceedsGlobalActions.length > 0 ? (
                             <View
                               style={[
                                 styles.badge,
@@ -1208,7 +1216,9 @@ function AutomationsWorkbench({
                               ]}
                             >
                               <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
-                                {t("triggers.tagPermissionCapped")}
+                                {rule.sessionMode === "existing_agent"
+                                  ? t("triggers.tagLimitedBySession")
+                                  : t("triggers.tagOverridesGlobal")}
                               </Text>
                             </View>
                           ) : null}
@@ -1903,6 +1913,7 @@ interface AutomationRuleEditorViewProps {
   initialTemplateId?: TriggerTemplateId;
   globalDefaultProviderModel: string;
   aiPermissionMode: AiPermissionMode;
+  aiAllowedActions?: readonly TriggerAction[];
   aiAllowedAccountIds: readonly string[];
   syncIntervalMinutes: number;
   onEnableAutoSync?: () => Promise<void> | void;
@@ -1913,7 +1924,7 @@ interface AutomationRuleEditorViewProps {
     agent: { id: string; title?: string | null; cwd?: string | null; status?: string };
   }>;
   saving: boolean;
-  actionLabel: (action: TriggerAction) => string;
+  permissionChipLabel: (chipId: PermissionChipId) => string;
   templateTitle: (id: TriggerTemplateId) => string;
   onCancel: () => void;
   onSave: (input: TriggerRuleInput) => void;
@@ -1927,6 +1938,7 @@ function AutomationRuleEditorView({
   initialTemplateId,
   globalDefaultProviderModel,
   aiPermissionMode,
+  aiAllowedActions,
   aiAllowedAccountIds,
   syncIntervalMinutes,
   onEnableAutoSync,
@@ -1935,16 +1947,21 @@ function AutomationRuleEditorView({
   workspaces,
   agents,
   saving,
-  actionLabel,
+  permissionChipLabel,
   templateTitle,
   onCancel,
   onSave,
 }: AutomationRuleEditorViewProps) {
-  const { t } = useEmailTranslation();
+  const { t, locale } = useEmailTranslation();
   const toast = useToast();
   const fontSizeSm = theme.fontSize?.sm ?? 12;
   const fontSizeBase = theme.fontSize?.base ?? 14;
   const nextRowKeyRef = useRef(1);
+
+  const globalAllowedActions = useMemo(
+    () => resolveGlobalAiAllowedActions(aiPermissionMode, aiAllowedActions),
+    [aiPermissionMode, aiAllowedActions],
+  );
 
   const templatePrompt = (id: TriggerTemplateId): string => {
     switch (id) {
@@ -1965,20 +1982,16 @@ function AutomationRuleEditorView({
         name: "",
         event: "on_receive" as TriggerEventType,
         prompt: "",
-        allowedActions: defaultActionsForAiMode(aiPermissionMode),
+        allowedActions: globalAllowedActions,
         notifyPolicy: "on_error" as TriggerNotifyPolicy,
       };
     }
     const tpl = TRIGGER_RULE_TEMPLATES.find((item) => item.id === id);
-    const { effectiveActions } = resolveEffectiveTriggerActions(
-      tpl ? tpl.allowedActions : defaultActionsForAiMode(aiPermissionMode),
-      aiPermissionMode,
-    );
     return {
       name: templateTitle(id),
       event: tpl?.event ?? ("on_receive" as TriggerEventType),
       prompt: templatePrompt(id),
-      allowedActions: effectiveActions,
+      allowedActions: expandTriggerActions(tpl ? tpl.allowedActions : globalAllowedActions),
       notifyPolicy: tpl?.notifyPolicy ?? ("on_error" as TriggerNotifyPolicy),
     };
   };
@@ -2027,7 +2040,9 @@ function AutomationRuleEditorView({
     initialRule?.executionMode ?? "safe_triage",
   );
   const [allowedActions, setAllowedActions] = useState<TriggerAction[]>(
-    initialRule?.allowedActions ?? seed?.allowedActions ?? defaultActionsForAiMode(aiPermissionMode),
+    initialRule
+      ? expandTriggerActions(initialRule.allowedActions)
+      : (seed?.allowedActions ?? globalAllowedActions),
   );
   const [sessionMode, setSessionMode] = useState<TriggerSessionMode>(
     initialRule?.sessionMode ?? "fresh",
@@ -2049,26 +2064,39 @@ function AutomationRuleEditorView({
     initialRule?.notifyPolicy ?? seed?.notifyPolicy ?? "on_error",
   );
 
+  const hasInitialTechOptions = Boolean(
+    initialRule &&
+      (initialRule.stopOnMatch ||
+        initialRule.allowCascade ||
+        (initialRule.sessionMode === "fresh" && !initialRule.autoArchive) ||
+        ((initialRule.event === "on_move" || initialRule.event === "on_flag_change") &&
+          initialRule.includeRemoteSync)),
+  );
+
   const hasInitialAdvanced = Boolean(
     initialRule &&
       (initialRule.executionMode !== "safe_triage" ||
         initialRule.sessionMode !== "fresh" ||
-        !initialRule.autoArchive ||
         Boolean(
           initialModel.provider ||
             initialModel.model ||
             initialModel.thinkingOptionId ||
             initialRule.agentModeId,
         ) ||
-        initialRule.stopOnMatch ||
-        initialRule.allowCascade ||
-        initialRule.includeRemoteSync),
+        hasInitialTechOptions),
   );
 
   const [showFilters, setShowFilters] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(hasInitialAdvanced);
+  const [showModelPicker, setShowModelPicker] = useState(false);
+  const [showMoreTech, setShowMoreTech] = useState(hasInitialTechOptions);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [enablingAutoSync, setEnablingAutoSync] = useState(false);
+
+  const providerCatalog = usePaseoProviderCatalog(
+    hostId,
+    showAdvanced && sessionMode !== "existing_agent",
+  );
 
   const fieldOptions = useMemo<InlineSelectOption[]>(
     () => [
@@ -2192,15 +2220,24 @@ function AutomationRuleEditorView({
     setAccountIds((prev) => prev.filter((id) => !excludedSelectedAccountSet.has(id)));
   };
 
-  const { cappedActions } = useMemo(
-    () => resolveEffectiveTriggerActions(allowedActions, aiPermissionMode),
-    [allowedActions, aiPermissionMode],
+  const { effectiveActions, exceedsGlobalActions } = useMemo(
+    () => resolveEffectiveTriggerActions(allowedActions, aiPermissionMode, aiAllowedActions),
+    [allowedActions, aiPermissionMode, aiAllowedActions],
   );
 
-  const toggleAction = (action: TriggerAction) => {
-    setAllowedActions((prev) =>
-      prev.includes(action) ? prev.filter((a) => a !== action) : [...prev, action],
-    );
+  const exceedingChipIds = useMemo(
+    () => summarizeExceedingPermissionChips(exceedsGlobalActions),
+    [exceedsGlobalActions],
+  );
+
+  const listSeparator = locale.toLowerCase().startsWith("zh") ? "、" : ", ";
+  const exceedingActionsLabel = useMemo(
+    () => exceedingChipIds.map(permissionChipLabel).join(listSeparator),
+    [exceedingChipIds, permissionChipLabel, listSeparator],
+  );
+
+  const handleTogglePermissionChip = (chipId: PermissionChipId) => {
+    setAllowedActions((prev) => togglePermissionChip(prev, chipId));
   };
 
   const toggleAccount = (id: string) => {
@@ -2308,12 +2345,144 @@ function AutomationRuleEditorView({
     return base;
   }, [customMailboxes, t]);
 
-  const globalModeLabel =
-    aiPermissionMode === "read_only"
-      ? t("settings.aiModeReadOnly")
-      : aiPermissionMode === "draft_only"
-        ? t("settings.aiModeDraftOnly")
-        : t("settings.aiModeFull");
+  const runModeCard: "single" | "memory" | "advanced" =
+    sessionMode === "existing_agent" || executionMode === "full_agent"
+      ? "advanced"
+      : sessionMode === "reuse_own"
+        ? "memory"
+        : "single";
+
+  const hasModelOverride = Boolean(
+    agentProvider.trim() ||
+      agentModel.trim() ||
+      thinkingOptionId.trim() ||
+      (executionMode === "full_agent" && agentModeId.trim()),
+  );
+
+  const techOverrideCount =
+    (stopOnMatch ? 1 : 0) +
+    (allowCascade ? 1 : 0) +
+    (sessionMode === "fresh" && !autoArchive ? 1 : 0) +
+    ((event === "on_move" || event === "on_flag_change") && includeRemoteSync ? 1 : 0);
+
+  const actionsDifferFromGlobal = useMemo(() => {
+    const a = new Set(effectiveActions);
+    const b = new Set(globalAllowedActions);
+    if (a.size !== b.size) return true;
+    for (const item of a) {
+      if (!b.has(item)) return true;
+    }
+    return false;
+  }, [effectiveActions, globalAllowedActions]);
+
+  const advancedSummaryText = useMemo(() => {
+    const parts: string[] = [];
+    if (runModeCard === "memory") {
+      parts.push(t("triggers.runModeMemoryTitle"));
+    } else if (sessionMode === "existing_agent") {
+      parts.push(t("triggers.runModeExistingTab"));
+    } else if (executionMode === "full_agent") {
+      parts.push(t("triggers.runModeWorkspaceTab"));
+    }
+
+    if (actionsDifferFromGlobal) {
+      const chipCount = countActivePermissionChips(effectiveActions);
+      parts.push(
+        chipCount === 0
+          ? t("triggers.advancedSummaryReadOnly")
+          : t("triggers.advancedSummaryActions", { count: chipCount }),
+      );
+    }
+
+    if (notifyPolicy === "on_action") {
+      parts.push(t("triggers.notifySegAll"));
+    } else if (notifyPolicy === "silent") {
+      parts.push(t("triggers.notifySegSilent"));
+    }
+
+    if (sessionMode !== "existing_agent" && hasModelOverride) {
+      parts.push(t("triggers.advancedSummaryCustomModel"));
+    }
+
+    if (techOverrideCount > 0) {
+      parts.push(t("triggers.advancedSummaryFlowControl", { count: techOverrideCount }));
+    }
+
+    return parts.length > 0 ? parts.join(" · ") : t("triggers.advancedSummaryDefault");
+  }, [
+    runModeCard,
+    sessionMode,
+    executionMode,
+    actionsDifferFromGlobal,
+    effectiveActions,
+    notifyPolicy,
+    hasModelOverride,
+    techOverrideCount,
+    t,
+  ]);
+
+  const effectiveModelSummary = useMemo(() => {
+    const trimmedProvider = agentProvider.trim();
+    const trimmedModel = agentModel.trim();
+    const trimmedThinking = thinkingOptionId.trim();
+    const trimmedMode = executionMode === "full_agent" ? agentModeId.trim() : "";
+
+    let base: string;
+    if (trimmedProvider || trimmedModel) {
+      const spec =
+        trimmedProvider && trimmedModel
+          ? formatProviderSpec(trimmedProvider, trimmedModel)
+          : trimmedProvider || trimmedModel;
+      base = describeProviderModelSummary(spec, providerCatalog.entries);
+    } else if (globalDefaultProviderModel.trim()) {
+      base = t("triggers.modelSummaryGlobalDefault", {
+        summary: describeProviderModelSummary(globalDefaultProviderModel, providerCatalog.entries),
+      });
+    } else if (providerCatalog.primaryTarget) {
+      base = t("triggers.modelSummaryPaseoDefaultWithTarget", {
+        summary: `${providerCatalog.primaryTarget.providerLabel} · ${providerCatalog.primaryTarget.modelLabel}`,
+      });
+    } else {
+      base = t("triggers.modelSummaryPaseoDefault");
+    }
+
+    const extras: string[] = [];
+    if (trimmedThinking) {
+      const thinkingLabel =
+        FALLBACK_THINKING_OPTIONS.find((opt) => opt.id === trimmedThinking)?.label ??
+        trimmedThinking;
+      extras.push(thinkingLabel);
+    }
+    if (trimmedMode) {
+      const effectiveProvider =
+        trimmedProvider ||
+        normalizeAgentModelFields(globalDefaultProviderModel).provider ||
+        providerCatalog.primaryTarget?.provider ||
+        "";
+      const providerEntry = providerCatalog.entries.find((e) => e.provider === effectiveProvider);
+      const modeObj = providerEntry?.modes?.find((m) => m.id === trimmedMode);
+      extras.push(modeObj ? getModeDisplayLabel(modeObj) : trimmedMode);
+    }
+
+    return extras.length > 0 ? `${base} · ${extras.join(" · ")}` : base;
+  }, [
+    agentProvider,
+    agentModel,
+    thinkingOptionId,
+    agentModeId,
+    executionMode,
+    globalDefaultProviderModel,
+    providerCatalog.entries,
+    providerCatalog.primaryTarget,
+    t,
+  ]);
+
+  const notifyPolicyHint =
+    notifyPolicy === "on_action"
+      ? t("triggers.notifyHintAll")
+      : notifyPolicy === "silent"
+        ? t("triggers.notifyHintSilent")
+        : t("triggers.notifyHintError");
 
   const activeKeywordRowCount = keywordRows.filter(
     (row) => row.keywords.length > 0 || row.draft.trim().length > 0,
@@ -2592,7 +2761,7 @@ function AutomationRuleEditorView({
         </View>
       ) : null}
 
-      {!showAdvanced && cappedActions.length > 0 ? (
+      {!showAdvanced && exceedsGlobalActions.length > 0 ? (
         <View
           style={[
             styles.warningBanner,
@@ -2604,10 +2773,13 @@ function AutomationRuleEditorView({
         >
           <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
           <Text style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}>
-            {t("triggers.permissionCeilingWarning", {
-              mode: globalModeLabel,
-              actions: cappedActions.map(actionLabel).join(", "),
-            })}
+            {sessionMode === "existing_agent"
+              ? t("triggers.existingAgentPermissionWarning", {
+                  actions: exceedingActionsLabel,
+                })
+              : t("triggers.permissionOverrideWarning", {
+                  actions: exceedingActionsLabel,
+                })}
           </Text>
         </View>
       ) : null}
@@ -3153,14 +3325,19 @@ function AutomationRuleEditorView({
         </SettingsRow>
       </SettingsCard>
 
-        {/* Collapsible Advanced Options */}
+        {/* Collapsible Advanced Options (Version A) */}
         <SettingsCard>
           <Pressable
             accessibilityRole="button"
             onPress={() => setShowAdvanced((v) => !v)}
-            style={styles.collapseHeader}
+            style={[
+              styles.collapseHeader,
+              showAdvanced
+                ? { borderBottomWidth: 1, borderBottomColor: theme.colors.border }
+                : null,
+            ]}
           >
-            <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
               <Icon
                 name={showAdvanced ? "ChevronDown" : "ChevronRight"}
                 size={14}
@@ -3176,100 +3353,441 @@ function AutomationRuleEditorView({
                 {t("triggers.advancedTitle")}
               </Text>
             </View>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {t("triggers.advancedSummary")}
-            </Text>
+            <View style={styles.advancedHeaderRight}>
+              {!showAdvanced && exceedingChipIds.length > 0 ? (
+                <View
+                  style={[
+                    styles.inlineWarnBadge,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.statusWarning,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: theme.colors.statusWarning,
+                      fontSize: 10,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t("triggers.chipExceedsGlobalBadge")}
+                  </Text>
+                </View>
+              ) : null}
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  flexShrink: 1,
+                  textAlign: "right",
+                }}
+              >
+                {advancedSummaryText}
+              </Text>
+            </View>
           </Pressable>
 
           {showAdvanced ? (
             <>
-              <SettingsSelect<TriggerSessionMode>
-                label={t("triggers.sessionModeLabel")}
-                value={sessionMode}
-                options={[
-                  { label: t("triggers.sessionFresh"), value: "fresh" },
-                  { label: t("triggers.sessionReuseOwn"), value: "reuse_own" },
-                  { label: t("triggers.sessionExisting"), value: "existing_agent" },
-                ]}
-                onValueChange={(next) => {
-                  if (next === "fresh" || next === "reuse_own" || next === "existing_agent") {
-                    setSessionMode(next);
-                  }
-                }}
-              />
+              {/* 1. Run Mode (3-card intent selector) */}
+              <SettingsRow label={t("triggers.runModeLabel")}>
+                <View style={{ gap: 10 }}>
+                  <View
+                    style={[
+                      styles.runModeGrid,
+                      compact ? styles.runModeGridCompact : null,
+                    ]}
+                  >
+                    {(
+                      [
+                        {
+                          id: "single" as const,
+                          icon: "Zap",
+                          title: t("triggers.runModeSingleTitle"),
+                          desc: t("triggers.runModeSingleDesc"),
+                          showDefaultBadge: true,
+                          onSelect: () => {
+                            setExecutionMode("safe_triage");
+                            setSessionMode("fresh");
+                          },
+                        },
+                        {
+                          id: "memory" as const,
+                          icon: "History",
+                          title: t("triggers.runModeMemoryTitle"),
+                          desc: t("triggers.runModeMemoryDesc"),
+                          showDefaultBadge: false,
+                          onSelect: () => {
+                            setExecutionMode("safe_triage");
+                            setSessionMode("reuse_own");
+                          },
+                        },
+                        {
+                          id: "advanced" as const,
+                          icon: "Layers",
+                          title: t("triggers.runModeAdvancedTitle"),
+                          desc: t("triggers.runModeAdvancedDesc"),
+                          showDefaultBadge: false,
+                          onSelect: () => {
+                            if (
+                              executionMode !== "full_agent" &&
+                              sessionMode !== "existing_agent"
+                            ) {
+                              setExecutionMode("full_agent");
+                              setSessionMode("fresh");
+                            }
+                          },
+                        },
+                      ] as const
+                    ).map((card) => {
+                      const active = runModeCard === card.id;
+                      return (
+                        <Pressable
+                          key={card.id}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          onPress={card.onSelect}
+                          style={[
+                            styles.runModeCard,
+                            compact ? null : styles.runModeCardWide,
+                            {
+                              backgroundColor: active
+                                ? theme.colors.surface1
+                                : theme.colors.surface0,
+                              borderColor: active
+                                ? theme.colors.accent
+                                : theme.colors.border,
+                            },
+                          ]}
+                        >
+                          <View style={styles.runModeCardHeader}>
+                            <Icon
+                              name={card.icon}
+                              size={13}
+                              color={
+                                active ? theme.colors.accent : theme.colors.foregroundMuted
+                              }
+                            />
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                flex: 1,
+                                color: theme.colors.foreground,
+                                fontSize: fontSizeSm,
+                                fontWeight: active ? "600" : "500",
+                              }}
+                            >
+                              {card.title}
+                            </Text>
+                            {card.showDefaultBadge && active ? (
+                              <View
+                                style={[
+                                  styles.defaultMiniBadge,
+                                  {
+                                    backgroundColor: theme.colors.accent,
+                                  },
+                                ]}
+                              >
+                                <Text
+                                  style={{
+                                    color: theme.colors.accentForeground,
+                                    fontSize: 10,
+                                    fontWeight: "600",
+                                  }}
+                                >
+                                  {t("triggers.runModeDefaultBadge")}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+                          <Text
+                            style={{
+                              color: theme.colors.foregroundMuted,
+                              fontSize: 11,
+                              lineHeight: 15,
+                            }}
+                          >
+                            {card.desc}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
 
-              {sessionMode === "existing_agent" ? (
-                <View
-                  style={[
-                    styles.warningBanner,
-                    {
-                      marginHorizontal: 14,
-                      marginBottom: 8,
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Icon name="Info" size={14} color={theme.colors.foregroundMuted} />
-                  <Text style={{ flex: 1, color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
-                    {t("triggers.existingAgentPolicyNotice")}
-                  </Text>
+                  {runModeCard === "advanced" ? (
+                    <View
+                      style={[
+                        styles.runModeSubPanel,
+                        {
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <View
+                        style={[
+                          styles.segmentedBar,
+                          {
+                            backgroundColor: theme.colors.surface1,
+                            borderColor: theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{
+                            selected: sessionMode !== "existing_agent",
+                          }}
+                          onPress={() => {
+                            setExecutionMode("full_agent");
+                            if (sessionMode === "existing_agent") {
+                              setSessionMode("fresh");
+                            }
+                          }}
+                          style={[
+                            styles.segmentedBtn,
+                            sessionMode !== "existing_agent"
+                              ? { backgroundColor: theme.colors.accent }
+                              : null,
+                          ]}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: fontSizeSm,
+                              fontWeight:
+                                sessionMode !== "existing_agent" ? "600" : "500",
+                              color:
+                                sessionMode !== "existing_agent"
+                                  ? theme.colors.accentForeground
+                                  : theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {t("triggers.runModeWorkspaceTab")}
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityState={{
+                            selected: sessionMode === "existing_agent",
+                          }}
+                          onPress={() => {
+                            setSessionMode("existing_agent");
+                            setShowModelPicker(false);
+                          }}
+                          style={[
+                            styles.segmentedBtn,
+                            sessionMode === "existing_agent"
+                              ? { backgroundColor: theme.colors.accent }
+                              : null,
+                          ]}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: fontSizeSm,
+                              fontWeight:
+                                sessionMode === "existing_agent" ? "600" : "500",
+                              color:
+                                sessionMode === "existing_agent"
+                                  ? theme.colors.accentForeground
+                                  : theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {t("triggers.runModeExistingTab")}
+                          </Text>
+                        </Pressable>
+                      </View>
+
+                      {sessionMode === "existing_agent" ? (
+                        <View style={{ gap: 8 }}>
+                          {agents.length > 0 ? (
+                            <SettingsSelect
+                              label={t("triggers.targetAgentPlaceholder")}
+                              value={
+                                agents.some((a) => a.agent.id === targetAgentId)
+                                  ? targetAgentId
+                                  : "__manual__"
+                              }
+                              options={[
+                                {
+                                  label: t("triggers.targetAgentIdPlaceholder"),
+                                  value: "__manual__",
+                                },
+                                ...agents.map((a) => ({
+                                  label: `${a.agent.title || a.agent.id} (${a.agent.id.slice(0, 8)})`,
+                                  value: a.agent.id,
+                                })),
+                              ]}
+                              onValueChange={(next) => {
+                                if (next !== "__manual__") {
+                                  setTargetAgentId(next);
+                                }
+                              }}
+                            />
+                          ) : (
+                            <Text
+                              style={{
+                                color: theme.colors.foregroundMuted,
+                                fontSize: fontSizeSm,
+                              }}
+                            >
+                              {t("triggers.targetAgentEmpty")}
+                            </Text>
+                          )}
+                          <TextInput
+                            value={targetAgentId}
+                            onChangeText={setTargetAgentId}
+                            placeholder={t("triggers.targetAgentIdPlaceholder")}
+                            placeholderTextColor={theme.colors.foregroundMuted}
+                            style={[
+                              styles.textInput,
+                              {
+                                color: theme.colors.foreground,
+                                backgroundColor: theme.colors.surface1,
+                                borderColor: theme.colors.border,
+                                fontSize: fontSizeSm,
+                              },
+                            ]}
+                          />
+                          <View
+                            style={[
+                              styles.infoBanner,
+                              {
+                                backgroundColor: theme.colors.surface1,
+                                borderColor: theme.colors.border,
+                              },
+                            ]}
+                          >
+                            <Icon name="Info" size={14} color={theme.colors.foregroundMuted} />
+                            <Text
+                              style={{
+                                flex: 1,
+                                color: theme.colors.foregroundMuted,
+                                fontSize: 11,
+                              }}
+                            >
+                              {t("triggers.existingAgentPolicyNotice")}
+                            </Text>
+                          </View>
+                        </View>
+                      ) : (
+                        <View style={{ gap: 6 }}>
+                          {workspaces.length > 0 ? (
+                            <SettingsSelect
+                              label={t("triggers.workspaceLabel")}
+                              value={workspaceId || "__none__"}
+                              options={[
+                                {
+                                  label: t("triggers.workspacePlaceholder"),
+                                  value: "__none__",
+                                },
+                                ...workspaces.map((ws) => ({
+                                  label: ws.name || ws.workspaceDirectory || ws.id,
+                                  value: ws.id,
+                                })),
+                              ]}
+                              onValueChange={(next) => {
+                                setWorkspaceId(next === "__none__" ? "" : next);
+                              }}
+                            />
+                          ) : (
+                            <View style={{ gap: 4 }}>
+                              <Text
+                                style={{
+                                  color: theme.colors.foregroundMuted,
+                                  fontSize: 11,
+                                }}
+                              >
+                                {t("triggers.workspaceEmpty")}
+                              </Text>
+                              <TextInput
+                                value={workspaceId}
+                                onChangeText={setWorkspaceId}
+                                placeholder={t("triggers.workspacePlaceholder")}
+                                placeholderTextColor={theme.colors.foregroundMuted}
+                                style={[
+                                  styles.textInput,
+                                  {
+                                    color: theme.colors.foreground,
+                                    backgroundColor: theme.colors.surface1,
+                                    borderColor: theme.colors.border,
+                                    fontSize: fontSizeSm,
+                                  },
+                                ]}
+                              />
+                            </View>
+                          )}
+
+                          <SettingsSwitch
+                            label={t("triggers.reuseWorkspaceSessionLabel")}
+                            hint={t("triggers.reuseWorkspaceSessionHint")}
+                            value={sessionMode === "reuse_own"}
+                            onValueChange={(next) =>
+                              setSessionMode(next ? "reuse_own" : "fresh")
+                            }
+                          />
+                        </View>
+                      )}
+                    </View>
+                  ) : null}
                 </View>
-              ) : (
-                <SettingsSelect<TriggerExecutionMode>
-                  label={t("triggers.executionModeLabel")}
-                  hint={
-                    executionMode === "safe_triage"
-                      ? t("triggers.modeSafeTriageHint")
-                      : t("triggers.modeFullAgentHint")
-                  }
-                  value={executionMode}
-                  options={[
-                    { label: t("triggers.modeSafeTriage"), value: "safe_triage" },
-                    { label: t("triggers.modeFullAgent"), value: "full_agent" },
-                  ]}
-                  onValueChange={(next) => {
-                    if (next === "safe_triage" || next === "full_agent") {
-                      setExecutionMode(next);
-                    }
-                  }}
-                />
-              )}
+              </SettingsRow>
 
+              {/* 2. Allowed Email Actions (5 direct toggle chips) */}
               <SettingsRow
                 label={t("triggers.allowedActionsLabel")}
                 hint={t("triggers.allowedActionsHint")}
               >
                 <View style={{ gap: 8 }}>
                   <View style={styles.chipWrap}>
-                    {ALL_TRIGGER_ACTIONS.map((action) => {
-                      const selected = allowedActions.includes(action);
-                      const isCapped = cappedActions.includes(action);
+                    {EMAIL_PERMISSION_CHIPS.map((chip) => {
+                      const selected = isPermissionChipActive(allowedActions, chip.id);
+                      const exceedsGlobal = isPermissionChipExceedingGlobal(
+                        allowedActions,
+                        exceedsGlobalActions,
+                        chip.id,
+                      );
                       return (
                         <Pressable
-                          key={action}
+                          key={chip.id}
                           accessibilityRole="button"
-                          onPress={() => toggleAction(action)}
+                          accessibilityState={{ selected }}
+                          onPress={() => handleTogglePermissionChip(chip.id)}
                           style={[
-                            styles.selectChip,
+                            styles.permChip,
                             {
                               backgroundColor: selected
-                                ? isCapped
+                                ? exceedsGlobal
                                   ? theme.colors.surface1
                                   : theme.colors.accent
                                 : theme.colors.surface0,
                               borderColor: selected
-                                ? isCapped
+                                ? exceedsGlobal
                                   ? theme.colors.statusWarning
                                   : theme.colors.accent
                                 : theme.colors.border,
                             },
                           ]}
                         >
+                          {selected ? (
+                            <Icon
+                              name={exceedsGlobal ? "AlertTriangle" : "Check"}
+                              size={12}
+                              color={
+                                exceedsGlobal
+                                  ? theme.colors.statusWarning
+                                  : theme.colors.accentForeground
+                              }
+                            />
+                          ) : null}
                           <Text
                             style={{
                               color: selected
-                                ? isCapped
+                                ? exceedsGlobal
                                   ? theme.colors.statusWarning
                                   : theme.colors.accentForeground
                                 : theme.colors.foreground,
@@ -3277,14 +3795,35 @@ function AutomationRuleEditorView({
                               fontWeight: selected ? "600" : "400",
                             }}
                           >
-                            {actionLabel(action)}
+                            {permissionChipLabel(chip.id)}
                           </Text>
+                          {exceedsGlobal ? (
+                            <View
+                              style={[
+                                styles.chipMiniTag,
+                                {
+                                  borderColor: theme.colors.statusWarning,
+                                  backgroundColor: theme.colors.surface0,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={{
+                                  color: theme.colors.statusWarning,
+                                  fontSize: 10,
+                                  fontWeight: "600",
+                                }}
+                              >
+                                {t("triggers.chipExceedsGlobalBadge")}
+                              </Text>
+                            </View>
+                          ) : null}
                         </Pressable>
                       );
                     })}
                   </View>
 
-                  {cappedActions.length > 0 ? (
+                  {exceedingChipIds.length > 0 ? (
                     <View
                       style={[
                         styles.warningBanner,
@@ -3298,177 +3837,268 @@ function AutomationRuleEditorView({
                       <Text
                         style={{ flex: 1, color: theme.colors.statusWarning, fontSize: fontSizeSm }}
                       >
-                        {t("triggers.permissionCeilingWarning", {
-                          mode: globalModeLabel,
-                          actions: cappedActions.map(actionLabel).join(", "),
-                        })}
+                        {sessionMode === "existing_agent"
+                          ? t("triggers.existingAgentPermissionWarning", {
+                              actions: exceedingActionsLabel,
+                            })
+                          : t("triggers.permissionOverrideWarning", {
+                              actions: exceedingActionsLabel,
+                            })}
                       </Text>
                     </View>
                   ) : null}
                 </View>
               </SettingsRow>
 
-              {sessionMode === "fresh" ? (
-                <SettingsSwitch
-                  label={t("triggers.autoArchiveLabel")}
-                  hint={t("triggers.autoArchiveHint")}
-                  value={autoArchive}
-                  onValueChange={setAutoArchive}
-                />
-              ) : null}
-
-              {sessionMode === "existing_agent" ? (
-                <SettingsRow label={t("triggers.targetAgentLabel")}>
-                  <View style={{ gap: 8 }}>
-                    {agents.length > 0 ? (
-                      <SettingsSelect
-                        label={t("triggers.targetAgentPlaceholder")}
-                        value={
-                          agents.some((a) => a.agent.id === targetAgentId)
-                            ? targetAgentId
-                            : "__manual__"
-                        }
-                        options={[
-                          { label: t("triggers.targetAgentIdPlaceholder"), value: "__manual__" },
-                          ...agents.map((a) => ({
-                            label: `${a.agent.title || a.agent.id} (${a.agent.id.slice(0, 8)})`,
-                            value: a.agent.id,
-                          })),
+              {/* 3. Notification Policy (3-option segmented bar + dynamic 1-line hint) */}
+              <SettingsRow
+                label={t("triggers.notifyPolicyLabel")}
+                hint={notifyPolicyHint}
+              >
+                <View
+                  style={[
+                    styles.segmentedBar,
+                    {
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  {(
+                    [
+                      { value: "on_action" as const, label: t("triggers.notifySegAll") },
+                      { value: "on_error" as const, label: t("triggers.notifySegError") },
+                      { value: "silent" as const, label: t("triggers.notifySegSilent") },
+                    ] as const
+                  ).map((opt) => {
+                    const active = notifyPolicy === opt.value;
+                    return (
+                      <Pressable
+                        key={opt.value}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        onPress={() => setNotifyPolicy(opt.value)}
+                        style={[
+                          styles.segmentedBtn,
+                          active ? { backgroundColor: theme.colors.accent } : null,
                         ]}
-                        onValueChange={(next) => {
-                          if (next !== "__manual__") {
-                            setTargetAgentId(next);
-                          }
-                        }}
-                      />
-                    ) : (
-                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
-                        {t("triggers.targetAgentEmpty")}
-                      </Text>
-                    )}
-                    <TextInput
-                      value={targetAgentId}
-                      onChangeText={setTargetAgentId}
-                      placeholder={t("triggers.targetAgentIdPlaceholder")}
-                      placeholderTextColor={theme.colors.foregroundMuted}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            fontSize: fontSizeSm,
+                            fontWeight: active ? "600" : "500",
+                            color: active
+                              ? theme.colors.accentForeground
+                              : theme.colors.foregroundMuted,
+                          }}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </SettingsRow>
+
+              {/* 4. AI Model (Single-line summary + Change toggle) */}
+              {sessionMode !== "existing_agent" ? (
+                <SettingsRow label={t("triggers.modelOverrideLabel")}>
+                  <View style={{ gap: 8 }}>
+                    <View
                       style={[
-                        styles.textInput,
+                        styles.modelSummaryBar,
                         {
-                          color: theme.colors.foreground,
                           backgroundColor: theme.colors.surface0,
                           borderColor: theme.colors.border,
-                          fontSize: fontSizeSm,
                         },
                       ]}
-                    />
+                    >
+                      <Text
+                        numberOfLines={1}
+                        ellipsizeMode="tail"
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          color: theme.colors.foreground,
+                          fontSize: fontSizeSm,
+                          fontWeight: hasModelOverride ? "600" : "400",
+                        }}
+                      >
+                        {effectiveModelSummary}
+                      </Text>
+                      {hasModelOverride ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => {
+                            setAgentProvider("");
+                            setAgentModel("");
+                            setThinkingOptionId("");
+                            setAgentModeId("");
+                          }}
+                          style={styles.modelResetLink}
+                        >
+                          <Text
+                            style={{
+                              color: theme.colors.foregroundMuted,
+                              fontSize: 11,
+                              fontWeight: "500",
+                            }}
+                          >
+                            {t("triggers.modelResetAction")}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => setShowModelPicker((v) => !v)}
+                        style={[
+                          styles.miniBtn,
+                          {
+                            backgroundColor: showModelPicker
+                              ? theme.colors.accent
+                              : theme.colors.surface1,
+                            borderColor: showModelPicker
+                              ? theme.colors.accent
+                              : theme.colors.border,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={{
+                            color: showModelPicker
+                              ? theme.colors.accentForeground
+                              : theme.colors.foreground,
+                            fontSize: 11,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {showModelPicker
+                            ? t("triggers.modelDoneAction")
+                            : t("triggers.modelChangeAction")}
+                        </Text>
+                      </Pressable>
+                    </View>
+
+                    {showModelPicker ? (
+                      <AgentModelPicker
+                        compact
+                        hostId={hostId}
+                        open={showAdvanced && showModelPicker}
+                        provider={agentProvider}
+                        model={agentModel}
+                        thinking={thinkingOptionId}
+                        modeId={executionMode === "full_agent" ? agentModeId : undefined}
+                        defaultProviderModel={globalDefaultProviderModel}
+                        onChange={(next) => {
+                          setAgentProvider(next.provider);
+                          setAgentModel(next.model);
+                          setThinkingOptionId(next.thinking);
+                          if (next.modeId !== undefined) {
+                            setAgentModeId(next.modeId);
+                          }
+                          if (errorText) setErrorText(null);
+                        }}
+                        theme={theme}
+                      />
+                    ) : null}
                   </View>
                 </SettingsRow>
-              ) : (
-                <>
-                  {executionMode === "full_agent" ? (
-                    <>
-                      {workspaces.length > 0 ? (
-                        <SettingsSelect
-                          label={t("triggers.workspaceLabel")}
-                          value={workspaceId || "__none__"}
-                          options={[
-                            { label: t("triggers.workspacePlaceholder"), value: "__none__" },
-                            ...workspaces.map((ws) => ({
-                              label: ws.name || ws.workspaceDirectory || ws.id,
-                              value: ws.id,
-                            })),
-                          ]}
-                          onValueChange={(next) => {
-                            setWorkspaceId(next === "__none__" ? "" : next);
-                          }}
-                        />
-                      ) : (
-                        <SettingsRow
-                          label={t("triggers.workspaceLabel")}
-                          hint={t("triggers.workspaceEmpty")}
-                        >
-                          <TextInput
-                            value={workspaceId}
-                            onChangeText={setWorkspaceId}
-                            placeholder={t("triggers.workspacePlaceholder")}
-                            placeholderTextColor={theme.colors.foregroundMuted}
-                            style={[
-                              styles.textInput,
-                              {
-                                color: theme.colors.foreground,
-                                backgroundColor: theme.colors.surface0,
-                                borderColor: theme.colors.border,
-                                fontSize: fontSizeSm,
-                              },
-                            ]}
-                          />
-                        </SettingsRow>
-                      )}
-                    </>
-                  ) : null}
-
-                  <SettingsRow label={t("triggers.modelOverrideLabel")}>
-                    <AgentModelPicker
-                      compact
-                      hostId={hostId}
-                      open={showAdvanced}
-                      provider={agentProvider}
-                      model={agentModel}
-                      thinking={thinkingOptionId}
-                      modeId={executionMode === "full_agent" ? agentModeId : undefined}
-                      defaultProviderModel={globalDefaultProviderModel}
-                      onChange={(next) => {
-                        setAgentProvider(next.provider);
-                        setAgentModel(next.model);
-                        setThinkingOptionId(next.thinking);
-                        if (next.modeId !== undefined) {
-                          setAgentModeId(next.modeId);
-                        }
-                        if (errorText) setErrorText(null);
-                      }}
-                      theme={theme}
-                    />
-                  </SettingsRow>
-                </>
-              )}
-
-              <SettingsSelect<TriggerNotifyPolicy>
-                label={t("triggers.notifyPolicyLabel")}
-                value={notifyPolicy}
-                options={[
-                  { label: t("triggers.notifyOnError"), value: "on_error" },
-                  { label: t("triggers.notifyOnAction"), value: "on_action" },
-                  { label: t("triggers.notifySilent"), value: "silent" },
-                ]}
-                onValueChange={(next) => {
-                  if (next === "on_error" || next === "on_action" || next === "silent") {
-                    setNotifyPolicy(next);
-                  }
-                }}
-              />
-
-              <SettingsSwitch
-                label={t("triggers.stopOnMatchLabel")}
-                hint={t("triggers.stopOnMatchHint")}
-                value={stopOnMatch}
-                onValueChange={setStopOnMatch}
-              />
-
-              <SettingsSwitch
-                label={t("triggers.allowCascadeLabel")}
-                hint={t("triggers.allowCascadeHint")}
-                value={allowCascade}
-                onValueChange={setAllowCascade}
-              />
-
-              {event === "on_move" || event === "on_flag_change" ? (
-                <SettingsSwitch
-                  label={t("triggers.includeRemoteSyncLabel")}
-                  hint={t("triggers.includeRemoteSyncHint")}
-                  value={includeRemoteSync}
-                  onValueChange={setIncludeRemoteSync}
-                />
               ) : null}
+
+              {/* 5. Secondary Collapse: More Technical Options (Flow Control & Sync) */}
+              <View
+                style={[
+                  styles.moreTechSection,
+                  { borderTopColor: theme.colors.border },
+                ]}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setShowMoreTech((v) => !v)}
+                  style={styles.moreTechHeader}
+                >
+                  <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <Icon
+                      name={showMoreTech ? "ChevronDown" : "ChevronRight"}
+                      size={13}
+                      color={theme.colors.foregroundMuted}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        flex: 1,
+                        color: theme.colors.foregroundMuted,
+                        fontSize: fontSizeSm,
+                        fontWeight: "500",
+                      }}
+                    >
+                      {t("triggers.moreTechTitle")}
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.badge,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor:
+                          techOverrideCount > 0 ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color:
+                          techOverrideCount > 0
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted,
+                        fontSize: 10,
+                        fontWeight: techOverrideCount > 0 ? "600" : "400",
+                      }}
+                    >
+                      {techOverrideCount > 0
+                        ? t("triggers.moreTechActiveCount", { count: techOverrideCount })
+                        : t("triggers.moreTechAllDefault")}
+                    </Text>
+                  </View>
+                </Pressable>
+
+                {showMoreTech ? (
+                  <View>
+                    <SettingsSwitch
+                      label={t("triggers.stopOnMatchLabel")}
+                      hint={t("triggers.stopOnMatchHint")}
+                      value={stopOnMatch}
+                      onValueChange={setStopOnMatch}
+                    />
+
+                    <SettingsSwitch
+                      label={t("triggers.allowCascadeLabel")}
+                      hint={t("triggers.allowCascadeHint")}
+                      value={allowCascade}
+                      onValueChange={setAllowCascade}
+                    />
+
+                    {sessionMode === "fresh" ? (
+                      <SettingsSwitch
+                        label={t("triggers.autoArchiveLabel")}
+                        hint={t("triggers.autoArchiveHint")}
+                        value={autoArchive}
+                        onValueChange={setAutoArchive}
+                      />
+                    ) : null}
+
+                    {event === "on_move" || event === "on_flag_change" ? (
+                      <SettingsSwitch
+                        label={t("triggers.includeRemoteSyncLabel")}
+                        hint={t("triggers.includeRemoteSyncHint")}
+                        value={includeRemoteSync}
+                        onValueChange={setIncludeRemoteSync}
+                      />
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
             </>
           ) : null}
         </SettingsCard>
@@ -3905,5 +4535,107 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     paddingHorizontal: 10,
     paddingVertical: 6,
+  },
+  advancedHeaderRight: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 6,
+    minWidth: 0,
+  },
+  inlineWarnBadge: {
+    borderWidth: 1,
+    borderRadius: 4,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    flexShrink: 0,
+  },
+  runModeGrid: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  runModeGridCompact: {
+    flexDirection: "column",
+  },
+  runModeCard: {
+    borderWidth: 1,
+    borderRadius: 7,
+    padding: 9,
+    gap: 4,
+  },
+  runModeCardWide: {
+    flex: 1,
+    minWidth: 0,
+  },
+  runModeCardHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  defaultMiniBadge: {
+    borderRadius: 4,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+  },
+  runModeSubPanel: {
+    borderWidth: 1,
+    borderRadius: 7,
+    padding: 10,
+    gap: 10,
+  },
+  segmentedBar: {
+    flexDirection: "row",
+    borderWidth: 1,
+    borderRadius: 6,
+    padding: 2,
+    gap: 2,
+  },
+  segmentedBtn: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+  },
+  permChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  chipMiniTag: {
+    borderWidth: 1,
+    borderRadius: 4,
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+  },
+  modelSummaryBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+  },
+  modelResetLink: {
+    paddingHorizontal: 4,
+    paddingVertical: 2,
+  },
+  moreTechSection: {
+    borderTopWidth: 1,
+  },
+  moreTechHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
   },
 });

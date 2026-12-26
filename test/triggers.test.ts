@@ -5522,3 +5522,18 @@ test("Granular mark_read vs star vs legacy flag enforcement and trigger override
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("AutomationsModal uses session-limited warning and badge for existing_agent rules exceeding global permissions", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url).href);
+  const automationsSrc = await readFile(join(rootDir, "client/AutomationsModal.tsx"), "utf8");
+
+  assert.ok(
+    automationsSrc.includes('t("triggers.tagLimitedBySession")'),
+    "Rule list badge should use triggers.tagLimitedBySession for existing_agent rules",
+  );
+  assert.equal(
+    (automationsSrc.match(/t\("triggers\.existingAgentPermissionWarning"/g) ?? []).length,
+    2,
+    "Both collapsed and expanded warning banners should use triggers.existingAgentPermissionWarning for existing_agent",
+  );
+});
