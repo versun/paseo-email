@@ -306,6 +306,60 @@ export const getMessageRawRpc = defineRpc({
   }),
 });
 
+export const TranslateTargetLanguageSchema = z.enum([
+  "zh-CN",
+  "en",
+  "ja",
+  "ko",
+  "es",
+  "fr",
+  "de",
+]);
+export type TranslateTargetLanguage = z.infer<typeof TranslateTargetLanguageSchema>;
+
+export interface TranslateTargetLanguageOption {
+  readonly code: TranslateTargetLanguage;
+  readonly label: string;
+  readonly promptName: string;
+}
+
+export const TRANSLATE_TARGET_LANGUAGES: readonly TranslateTargetLanguageOption[] = [
+  { code: "zh-CN", label: "简体中文", promptName: "Simplified Chinese (简体中文)" },
+  { code: "en", label: "English", promptName: "English" },
+  { code: "ja", label: "日本語", promptName: "Japanese (日本語)" },
+  { code: "ko", label: "한국어", promptName: "Korean (한국어)" },
+  { code: "es", label: "Español", promptName: "Spanish (Español)" },
+  { code: "fr", label: "Français", promptName: "French (Français)" },
+  { code: "de", label: "Deutsch", promptName: "German (Deutsch)" },
+];
+
+export function resolveDefaultTranslateLanguage(locale: string): TranslateTargetLanguage {
+  const lower = locale.trim().toLowerCase();
+  if (lower.startsWith("zh")) return "zh-CN";
+  if (lower.startsWith("ja")) return "ja";
+  if (lower.startsWith("ko")) return "ko";
+  if (lower.startsWith("es")) return "es";
+  if (lower.startsWith("fr")) return "fr";
+  if (lower.startsWith("de")) return "de";
+  return "en";
+}
+
+export const translateMessageRpc = defineRpc({
+  name: "email.messages.translate",
+  input: z.object({
+    accountId: SafeAccountIdSchema,
+    id: z.string().trim().min(1),
+    targetLang: TranslateTargetLanguageSchema,
+  }),
+  output: z.object({
+    subject: z.string(),
+    text: z.string(),
+    targetLang: TranslateTargetLanguageSchema,
+    truncated: z.boolean(),
+    cached: z.boolean(),
+  }),
+});
+
 export const testAccountRpc = defineRpc({
   name: "email.accounts.test",
   input: AccountInputSchema,

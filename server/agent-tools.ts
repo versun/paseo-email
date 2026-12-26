@@ -1282,6 +1282,12 @@ export class EmailAgentTools {
         this.onContextPaseo(context.paseo);
       }
       if (request.purpose === "history") return;
+      if (
+        request.metadata &&
+        (request.metadata as Record<string, unknown>)["email.translate"] === true
+      ) {
+        return;
+      }
       await this.ready;
 
       const triggerMeta = this.resolveTriggerContext(request.agentId, request.metadata);
