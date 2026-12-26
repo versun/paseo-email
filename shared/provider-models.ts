@@ -40,6 +40,16 @@ export interface ResolvedModelTarget {
   modelLabel: string;
 }
 
+export interface PreferredProviderSpec {
+  provider: string;
+  model?: string;
+  thinkingOptionId?: string;
+}
+
+export interface ResolvedFastModelTarget extends ResolvedModelTarget {
+  preferredThinkingOptionId?: string;
+}
+
 export interface NormalizedAgentModelFields {
   provider?: string;
   model?: string;
@@ -60,6 +70,39 @@ export const FALLBACK_THINKING_OPTIONS: readonly ProviderThinkingOption[] = [
   { id: "xhigh", label: "XHigh" },
   { id: "max", label: "Max" },
 ];
+
+export function extractMetadataGenerationProviders(
+  daemonConfig:
+    | {
+        config?: {
+          metadataGeneration?: {
+            providers?: ReadonlyArray<{
+              provider?: string | null;
+              model?: string | null;
+              thinkingOptionId?: string | null;
+            }>;
+          };
+        };
+      }
+    | null
+    | undefined,
+): PreferredProviderSpec[] {
+  const result: PreferredProviderSpec[] = [];
+  for (const entry of daemonConfig?.config?.metadataGeneration?.providers ?? []) {
+    const normalized = normalizeAgentModelFields(
+      entry.provider ?? undefined,
+      entry.model ?? undefined,
+    );
+    if (!normalized.provider) continue;
+    const thinkingOptionId = entry.thinkingOptionId?.trim() || undefined;
+    result.push({
+      provider: normalized.provider,
+      ...(normalized.model ? { model: normalized.model } : {}),
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
+    });
+  }
+  return result;
+}
 
 export const extractPreferredProviders = (
   daemonConfig:
@@ -192,6 +235,38 @@ export function resolvePaseoPrimaryTarget(
   return pick(
     pool.find((e) => getSelectableModels(e).some((m) => m.isDefault === true)) ?? pool[0]!,
   );
+}
+
+export function resolveMetadataGenerationTarget(
+  entries: readonly ProviderCatalogEntry[],
+  specs: readonly PreferredProviderSpec[],
+): ResolvedFastModelTarget | null {
+  const enabled = entries.filter((e) => e.enabled !== false);
+  const ready = enabled.filter(
+    (e) => (e.status === undefined || e.status === "ready") && (e.models?.length ?? 0) > 0,
+  );
+  const pool = ready.length > 0 ? ready : enabled.filter((e) => (e.models?.length ?? 0) > 0);
+  if (pool.length === 0) return null;
+
+  for (const spec of specs) {
+    if (!spec.model) continue;
+    const entry = pool.find((e) => e.provider === spec.provider);
+    if (!entry) continue;
+    const modelObj =
+      getSelectableModels(entry).find((m) => m.id === spec.model) ??
+      entry.models?.find((m) => m.id === spec.model) ??
+      null;
+    if (!modelObj) continue;
+    return {
+      provider: entry.provider,
+      providerLabel: getProviderDisplayLabel(entry),
+      model: modelObj,
+      modelId: modelObj.id,
+      modelLabel: getModelDisplayLabel(modelObj),
+      ...(spec.thinkingOptionId ? { preferredThinkingOptionId: spec.thinkingOptionId } : {}),
+    };
+  }
+  return null;
 }
 
 export function formatProviderSpec(provider: string, model: string): string {

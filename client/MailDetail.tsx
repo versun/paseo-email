@@ -7,10 +7,14 @@ import {
   exportMessageRpc,
   getAttachmentRpc,
   getMessageRawRpc,
+  resolveDefaultTranslateLanguage,
+  TRANSLATE_TARGET_LANGUAGES,
+  translateMessageRpc,
   type AttachmentMeta,
   type MailFormat,
   type MessageDetail,
   type StoredFolder,
+  type TranslateTargetLanguage,
 } from "../shared/contracts";
 import {
   buildPrintDocumentTitle,
@@ -32,6 +36,7 @@ import {
   type OutgoingLinkInspection,
 } from "../shared/html-doc";
 import { buildEmailPrintHtml } from "../shared/print-html";
+import { isAccountAllowedForAi } from "../shared/settings";
 import { useEmailTranslation } from "./i18n";
 import {
   OutgoingLinkConfirmModal,
@@ -164,6 +169,8 @@ interface MailDetailProps {
   defaultFormat: MailFormat;
   blockTrackers: boolean;
   blockTrackingLinks: boolean;
+  aiToolsEnabled: boolean;
+  aiAllowedAccountIds: readonly string[];
   onBack?: () => void;
   onReply: (message: MessageDetail, all: boolean) => void;
   onForward: (message: MessageDetail) => void;
@@ -196,6 +203,8 @@ export function MailDetail({
   defaultFormat,
   blockTrackers,
   blockTrackingLinks,
+  aiToolsEnabled,
+  aiAllowedAccountIds,
   onBack,
   onReply,
   onForward,
@@ -217,8 +226,13 @@ export function MailDetail({
   const getAttachment = useRpc(getAttachmentRpc);
   const getMessageRaw = useRpc(getMessageRawRpc);
   const exportMessage = useRpc(exportMessageRpc);
+  const translateMessage = useRpc(translateMessageRpc);
 
   const messageKey = message ? `${message.accountId}:${message.id}` : null;
+  const defaultTranslateLang = useMemo(
+    () => resolveDefaultTranslateLanguage(locale),
+    [locale],
+  );
 
   const [imagesOverride, setImagesOverride] = useState<{
     messageKey: string;
@@ -251,6 +265,12 @@ export function MailDetail({
     messageKey: string;
     expanded: boolean;
   } | null>(null);
+  const [translateState, setTranslateState] = useState<{
+    messageKey: string;
+    active: boolean;
+    targetLang: TranslateTargetLanguage;
+  } | null>(null);
+  const [langPickerMessageKey, setLangPickerMessageKey] = useState<string | null>(null);
 
   // Derive per-message UI state synchronously by messageKey (and base settings)
   // so queries and child frames never observe stale values from the previous message.
@@ -293,6 +313,21 @@ export function MailDetail({
     messageKey !== null && recipientsOverride?.messageKey === messageKey
       ? recipientsOverride.expanded
       : false;
+  const translateAllowed =
+    Boolean(message) &&
+    isAccountAllowedForAi(message?.accountId, {
+      aiToolsEnabled,
+      aiAllowedAccountIds,
+    });
+  const translateActive =
+    translateAllowed &&
+    messageKey !== null &&
+    translateState?.messageKey === messageKey &&
+    translateState.active;
+  const translateTargetLang: TranslateTargetLanguage =
+    messageKey !== null && translateState?.messageKey === messageKey
+      ? translateState.targetLang
+      : defaultTranslateLang;
 
   // Garbage-collect stale overrides after navigation or setting changes so
   // returning to a previously viewed message starts fresh.
@@ -304,6 +339,8 @@ export function MailDetail({
     setPendingLinkConfirm((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setAttachmentsOverride((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setRecipientsOverride((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
+    setTranslateState((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
+    setLangPickerMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
   }, [messageKey]);
 
   useEffect(() => {
@@ -318,12 +355,56 @@ export function MailDetail({
     );
   }, [messageKey, autoLoadImages]);
 
+  useEffect(() => {
+    if (!translateAllowed) {
+      setTranslateState(null);
+      setLangPickerMessageKey(null);
+    }
+  }, [translateAllowed]);
+
   const handleSelectFormat = useCallback(
     (format: MailFormat) => {
       if (!messageKey) return;
       setFormatOverride({ messageKey, baseDefault: defaultFormat, format });
+      setTranslateState((prev) =>
+        prev && prev.messageKey === messageKey && prev.active ? { ...prev, active: false } : prev,
+      );
+      setLangPickerMessageKey(null);
     },
     [messageKey, defaultFormat],
+  );
+
+  const handleToggleTranslate = useCallback(() => {
+    if (!messageKey || !translateAllowed) return;
+    setLangPickerMessageKey(null);
+    setTranslateState((prev) => {
+      if (prev && prev.messageKey === messageKey) {
+        return { ...prev, active: !prev.active };
+      }
+      return { messageKey, active: true, targetLang: defaultTranslateLang };
+    });
+  }, [messageKey, translateAllowed, defaultTranslateLang]);
+
+  const handleShowOriginal = useCallback(() => {
+    if (!messageKey) return;
+    setLangPickerMessageKey(null);
+    setTranslateState((prev) =>
+      prev && prev.messageKey === messageKey ? { ...prev, active: false } : prev,
+    );
+  }, [messageKey]);
+
+  const handleToggleLangPicker = useCallback(() => {
+    if (!messageKey || !translateAllowed) return;
+    setLangPickerMessageKey((prev) => (prev === messageKey ? null : messageKey));
+  }, [messageKey, translateAllowed]);
+
+  const handleSelectTranslateLang = useCallback(
+    (targetLang: TranslateTargetLanguage) => {
+      if (!messageKey || !translateAllowed) return;
+      setLangPickerMessageKey(null);
+      setTranslateState({ messageKey, active: true, targetLang });
+    },
+    [messageKey, translateAllowed],
   );
 
   const handleAllowImages = useCallback(() => {
@@ -683,6 +764,50 @@ export function MailDetail({
         : undefined,
     staleTime: 5 * 60_000,
   });
+
+  const translateQuery = useQuery({
+    queryKey: ["email", "translate", message?.accountId, message?.id, translateTargetLang],
+    queryFn: () =>
+      translateMessage({
+        accountId: message!.accountId,
+        id: message!.id,
+        targetLang: translateTargetLang,
+      }),
+    enabled: Boolean(message) && translateActive,
+    staleTime: (query) => (query.state.data?.status === "done" ? Infinity : 0),
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchInterval: (query) =>
+      translateActive &&
+      query.state.status === "success" &&
+      query.state.data?.status === "pending"
+        ? 300
+        : false,
+  });
+
+  const translatedData =
+    translateQuery.data?.status === "done" ? translateQuery.data : null;
+  const isTranslating =
+    translateActive &&
+    !translatedData &&
+    (translateQuery.isFetching ||
+      (!translateQuery.isError && translateQuery.data?.status === "pending"));
+  const translateHasError =
+    translateActive && !translatedData && !isTranslating && translateQuery.isError;
+  const showingTranslatedBody = translateActive && Boolean(translatedData);
+  const langPickerOpen =
+    showingTranslatedBody && messageKey !== null && langPickerMessageKey === messageKey;
+  const translatedTextSegments = useMemo(
+    () =>
+      showingTranslatedBody && translatedData?.text
+        ? splitPlainTextWithUrls(translatedData.text)
+        : [],
+    [showingTranslatedBody, translatedData?.text],
+  );
+  const translateLangLabel =
+    TRANSLATE_TARGET_LANGUAGES.find((item) => item.code === translateTargetLang)?.label ??
+    translateTargetLang;
 
   const handleCopyEml = useCallback(() => {
     const raw = rawEmlQuery.data?.raw;
@@ -1189,8 +1314,26 @@ export function MailDetail({
               flexShrink: 1,
             }}
           >
-            {message.subject || t("mail.noSubject")}
+            {(showingTranslatedBody && translatedData?.subject) ||
+              message.subject ||
+              t("mail.noSubject")}
           </Text>
+          {showingTranslatedBody &&
+            translatedData?.subject &&
+            message.subject &&
+            translatedData.subject.trim() !== message.subject.trim() && (
+              <Text
+                selectable
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: fontSizeSm,
+                  lineHeight: Math.round(fontSizeSm * 1.4),
+                  marginTop: 2,
+                }}
+              >
+                {message.subject}
+              </Text>
+            )}
         </View>
 
         {/* Structured Header Metadata Grid (From / Reply-To / To / Cc / Date / Size) */}
@@ -1478,6 +1621,38 @@ export function MailDetail({
                 </Pressable>
               </View>
 
+              {translateAllowed && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("mail.translate")}
+                  accessibilityState={{ selected: translateActive }}
+                  onPress={handleToggleTranslate}
+                  style={({ pressed }) => [
+                    styles.trackerBadge,
+                    {
+                      backgroundColor:
+                        translateActive || pressed ? theme.colors.surface2 : theme.colors.surface0,
+                      borderColor: translateActive ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Icon
+                    name="Languages"
+                    size={12}
+                    color={translateActive ? theme.colors.accent : theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    style={{
+                      color: translateActive ? theme.colors.accent : theme.colors.foreground,
+                      fontSize: fontSizeSm - 1,
+                      fontWeight: translateActive ? "600" : "500",
+                    }}
+                  >
+                    {t("mail.translate")}
+                  </Text>
+                </Pressable>
+              )}
+
               {privacyPillInfo && (
                 <Pressable
                   accessibilityRole="button"
@@ -1554,8 +1729,171 @@ export function MailDetail({
         />
       )}
 
+      {/* Translation Notice & Language Switcher Bar */}
+      {translateActive && (
+        <View
+          style={[
+            styles.translateBarWrap,
+            {
+              backgroundColor: theme.colors.surface2,
+              borderBottomColor: theme.colors.border,
+              borderLeftColor: translateHasError
+                ? theme.colors.statusDanger
+                : theme.colors.accent,
+            },
+          ]}
+        >
+          <View style={styles.translateBarRow}>
+            <Icon
+              name={translateHasError ? "AlertCircle" : "Languages"}
+              size={15}
+              color={translateHasError ? theme.colors.statusDanger : theme.colors.accent}
+            />
+            {isTranslating ? (
+              <Text style={{ flexShrink: 1, color: theme.colors.foreground, fontSize: fontSizeSm }}>
+                {t("mail.translating", { lang: translateLangLabel })}
+              </Text>
+            ) : translateHasError ? (
+              <>
+                <Text
+                  style={{
+                    flexShrink: 1,
+                    color: theme.colors.statusDanger,
+                    fontSize: fontSizeSm,
+                  }}
+                >
+                  {translateQuery.error instanceof Error && translateQuery.error.message
+                    ? `${t("mail.translateFailed")}: ${translateQuery.error.message}`
+                    : t("mail.translateFailed")}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("app.retry")}
+                  hitSlop={6}
+                  onPress={() => void translateQuery.refetch()}
+                  style={({ pressed }) => [
+                    styles.remoteImagesLink,
+                    { opacity: pressed ? 0.55 : 1 },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: theme.colors.accent,
+                      fontSize: fontSizeSm,
+                      textDecorationLine: "underline",
+                    }}
+                  >
+                    {t("app.retry")}
+                  </Text>
+                </Pressable>
+              </>
+            ) : (
+              <>
+                <Text
+                  style={{ flexShrink: 1, color: theme.colors.foreground, fontSize: fontSizeSm }}
+                >
+                  {t("mail.translatedTo", { lang: translateLangLabel })}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("mail.translateSelectLanguage")}
+                  onPress={handleToggleLangPicker}
+                  style={({ pressed }) => [
+                    styles.translateLangBtn,
+                    {
+                      backgroundColor: pressed ? theme.colors.surface1 : theme.colors.surface0,
+                      borderColor: langPickerOpen ? theme.colors.accent : theme.colors.border,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: fontSizeSm - 1,
+                      fontWeight: "500",
+                    }}
+                  >
+                    {translateLangLabel}
+                  </Text>
+                  <Icon
+                    name={langPickerOpen ? "ChevronUp" : "ChevronDown"}
+                    size={11}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </Pressable>
+                {translatedData?.truncated && (
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm - 1 }}>
+                    ({t("mail.translateTruncated")})
+                  </Text>
+                )}
+              </>
+            )}
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("mail.translateShowOriginal")}
+              hitSlop={6}
+              onPress={handleShowOriginal}
+              style={({ pressed }) => [
+                styles.remoteImagesLink,
+                { opacity: pressed ? 0.55 : 1 },
+              ]}
+            >
+              <Text
+                style={{
+                  color: theme.colors.accent,
+                  fontSize: fontSizeSm,
+                  textDecorationLine: "underline",
+                }}
+              >
+                {t("mail.translateShowOriginal")}
+              </Text>
+            </Pressable>
+          </View>
+
+          {langPickerOpen && (
+            <View style={styles.translateLangRow}>
+              {TRANSLATE_TARGET_LANGUAGES.map((lang) => {
+                const selected = lang.code === translateTargetLang;
+                return (
+                  <Pressable
+                    key={lang.code}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    onPress={() => handleSelectTranslateLang(lang.code)}
+                    style={({ pressed }) => [
+                      styles.translateLangChip,
+                      {
+                        backgroundColor: selected
+                          ? theme.colors.accent
+                          : pressed
+                            ? theme.colors.surface1
+                            : theme.colors.surface0,
+                        borderColor: selected ? theme.colors.accent : theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: selected
+                          ? theme.colors.accentForeground
+                          : theme.colors.foreground,
+                        fontSize: fontSizeSm - 1,
+                        fontWeight: selected ? "600" : "500",
+                      }}
+                    >
+                      {lang.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+        </View>
+      )}
+
       {/* HTML Hidden Remote Images Notice Bar */}
-      {effectiveFormat === "html" && hasRemoteImages && !allowImages && (
+      {!showingTranslatedBody && effectiveFormat === "html" && hasRemoteImages && !allowImages && (
         <View
           style={[
             styles.remoteBar,
@@ -1626,7 +1964,8 @@ export function MailDetail({
       )}
 
       {/* Raw EML Truncation Notice Bar */}
-      {effectiveFormat === "eml" &&
+      {!showingTranslatedBody &&
+        effectiveFormat === "eml" &&
         rawEmlQuery.data?.available &&
         rawEmlQuery.data.truncated && (
           <View
@@ -1680,7 +2019,36 @@ export function MailDetail({
         style={styles.scroll}
         contentContainerStyle={{ padding: compact ? 14 : 20 }}
       >
-        {effectiveFormat === "html" && htmlDocument ? (
+        {showingTranslatedBody ? (
+          <Text
+            selectable
+            style={{
+              color: theme.colors.foreground,
+              fontSize: fontSizeBase,
+              lineHeight: fontSizeBase * 1.6,
+            }}
+          >
+            {translatedTextSegments.length > 0
+              ? translatedTextSegments.map((segment, index) =>
+                  segment.type === "url" ? (
+                    <Text
+                      key={`tr-url-${index}`}
+                      accessibilityRole="link"
+                      onPress={() => handleRequestOpenLink(segment.value, segment.value)}
+                      style={{
+                        color: theme.colors.accent,
+                        textDecorationLine: "underline",
+                      }}
+                    >
+                      {segment.value}
+                    </Text>
+                  ) : (
+                    segment.value
+                  ),
+                )
+              : translatedData?.text || ""}
+          </Text>
+        ) : effectiveFormat === "html" && htmlDocument ? (
           <HtmlFrame
             key={`${message.accountId}:${message.id}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}-${blockTrackingLinks ? "nolnk" : "lnk"}`}
             html={htmlDocument}
@@ -2120,6 +2488,40 @@ const styles = StyleSheet.create({
   },
   remoteImagesLink: {
     paddingVertical: 1,
+  },
+  translateBarWrap: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+    borderLeftWidth: 3,
+    gap: 8,
+  },
+  translateBarRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+  },
+  translateLangBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    height: 22,
+    paddingHorizontal: 7,
+    borderRadius: 4,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  translateLangRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  translateLangChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 4,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   scroll: {
     flex: 1,

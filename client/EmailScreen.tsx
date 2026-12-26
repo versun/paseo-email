@@ -4033,6 +4033,8 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
         defaultFormat={defaultFormat}
         blockTrackers={blockTrackers}
         blockTrackingLinks={blockTrackingLinks}
+        aiToolsEnabled={settings.status === "ready" && Boolean(settings.values.aiToolsEnabled)}
+        aiAllowedAccountIds={aiAllowedAccountIds}
         onBack={layout.compact ? () => updateSelectedMessageRef(null) : undefined}
         onReply={handleReply}
         onForward={handleForward}

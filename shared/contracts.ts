@@ -344,6 +344,22 @@ export function resolveDefaultTranslateLanguage(locale: string): TranslateTarget
   return "en";
 }
 
+export const TranslateMessageOutputSchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("done"),
+    subject: z.string(),
+    text: z.string(),
+    targetLang: TranslateTargetLanguageSchema,
+    truncated: z.boolean(),
+    cached: z.boolean(),
+  }),
+  z.object({
+    status: z.literal("pending"),
+    targetLang: TranslateTargetLanguageSchema,
+  }),
+]);
+export type TranslateMessageOutput = z.infer<typeof TranslateMessageOutputSchema>;
+
 export const translateMessageRpc = defineRpc({
   name: "email.messages.translate",
   input: z.object({
@@ -351,13 +367,7 @@ export const translateMessageRpc = defineRpc({
     id: z.string().trim().min(1),
     targetLang: TranslateTargetLanguageSchema,
   }),
-  output: z.object({
-    subject: z.string(),
-    text: z.string(),
-    targetLang: TranslateTargetLanguageSchema,
-    truncated: z.boolean(),
-    cached: z.boolean(),
-  }),
+  output: TranslateMessageOutputSchema,
 });
 
 export const testAccountRpc = defineRpc({

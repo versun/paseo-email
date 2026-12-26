@@ -104,3 +104,21 @@ export function defaultActionsForAiMode(
 ): TriggerAction[] {
   return resolveGlobalAiAllowedActions(mode, aiAllowedActions);
 }
+
+/**
+ * Checks whether AI access (including tools, automations, and email translation)
+ * is permitted for the given account under the current Email AI access settings.
+ * An empty `aiAllowedAccountIds` array permits all accounts when `aiToolsEnabled` is true.
+ */
+export function isAccountAllowedForAi(
+  accountId: string | null | undefined,
+  aiConfig: {
+    aiToolsEnabled: boolean;
+    aiAllowedAccountIds: readonly string[];
+  },
+): boolean {
+  if (!aiConfig.aiToolsEnabled) return false;
+  if (!accountId) return false;
+  if (aiConfig.aiAllowedAccountIds.length === 0) return true;
+  return aiConfig.aiAllowedAccountIds.includes(accountId);
+}

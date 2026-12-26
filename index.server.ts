@@ -2,6 +2,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { EmailAgentTools } from "./server/agent-tools";
 import { EmailService } from "./server/service";
+import { EmailTranslator } from "./server/translate";
 import { EmailTriggerEngine } from "./server/triggers";
 import {
   batchMessagesRpc,
@@ -32,6 +33,7 @@ import {
   sendEmailRpc,
   syncAccountsRpc,
   testAccountRpc,
+  translateMessageRpc,
   updateMessageRpc,
 } from "./shared/contracts";
 
@@ -72,6 +74,10 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const serverPaseo = (server as unknown as { paseo?: PaseoApi }).paseo ?? null;
+  const translator = new EmailTranslator(service, {
+    getAiConfig: () => agentTools.getConfig(),
+    settingsReady,
+  });
   const triggers = new EmailTriggerEngine({
     service,
     notifications: server.notifications,
@@ -107,6 +113,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getMessageRawRpc, async (input) =>
     service.getMessageRaw(input.accountId, input.id, { full: input.full }),
   );
+
+  server.handle(translateMessageRpc, async (input, context) => {
+    triggers.observeContextPaseo(context.paseo);
+    return translator.translate(context.paseo, input);
+  });
 
   server.handle(testAccountRpc, async (input) => service.testAccount(input));
 
@@ -220,6 +231,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    translator.clearCache();
     triggers.dispose();
     stopAgentTools();
     stopSettings();
