@@ -34,6 +34,7 @@ import {
   type ProviderModelOption,
 } from "../shared/provider-models";
 import {
+  expandTriggerActions,
   matchesTriggerRule,
   normalizeKeywordConditions,
   renderTriggerUserPrompt,
@@ -78,6 +79,7 @@ function computeReuseSessionSignature(
   providerModel: string,
   effectiveThinkingOptionId = rule.thinkingOptionId ?? "",
 ): string {
+  const sortedActions = [...expandTriggerActions(effectiveActions)].sort();
   const sortedTools = [...resolveAllowedEmailToolNames(effectiveActions)].sort();
   const sortedAccounts = [...new Set(rule.filter.accountIds)].sort();
   return JSON.stringify({
@@ -88,6 +90,7 @@ function computeReuseSessionSignature(
     thinking: effectiveThinkingOptionId,
     accounts: sortedAccounts,
     cascade: rule.allowCascade,
+    actions: sortedActions,
     tools: sortedTools,
   });
 }
@@ -1220,10 +1223,14 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
       const existing = existingIdx >= 0 ? store.rules[existingIdx] : undefined;
 
       const nextAccountIds = [...new Set(input.filter.accountIds)];
+      const existingExpandedActions = existing
+        ? expandTriggerActions(existing.allowedActions)
+        : [];
+      const nextExpandedActions = expandTriggerActions(input.allowedActions);
       const sameActions =
         existing !== undefined &&
-        existing.allowedActions.length === new Set(input.allowedActions).size &&
-        existing.allowedActions.every((a) => input.allowedActions.includes(a));
+        existingExpandedActions.length === nextExpandedActions.length &&
+        existingExpandedActions.every((a) => nextExpandedActions.includes(a));
       const sameAccounts =
         existing !== undefined &&
         existing.filter.accountIds.length === nextAccountIds.length &&
@@ -2042,6 +2049,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
         const { effectiveActions } = resolveEffectiveTriggerActions(
           rule.allowedActions,
           aiConfig.aiPermissionMode,
+          aiConfig.aiAllowedActions,
         );
         const allowedToolNames = resolveAllowedEmailToolNames(effectiveActions);
 
@@ -2187,6 +2195,8 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
                   refreshed.agent.metadata as Record<string, unknown> | null | undefined,
                 );
                 if (legacyMeta) {
+                  const legacyActions = [...expandTriggerActions(legacyMeta.allowedActions)].sort();
+                  const currentActions = [...expandTriggerActions(effectiveActions)].sort();
                   const legacyTools = [
                     ...resolveAllowedEmailToolNames(legacyMeta.allowedActions),
                   ].sort();
@@ -2196,6 +2206,8 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
                   signatureMatches =
                     legacyMeta.executionMode === latestRule.executionMode &&
                     legacyMeta.allowCascade === latestRule.allowCascade &&
+                    legacyActions.length === currentActions.length &&
+                    legacyActions.every((action, i) => action === currentActions[i]) &&
                     legacyTools.length === currentTools.length &&
                     legacyTools.every((tool, i) => tool === currentTools[i]) &&
                     legacyAccounts.length === currentAccounts.length &&

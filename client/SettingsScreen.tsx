@@ -21,12 +21,15 @@ import { useQuery } from "@tanstack/react-query";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { EmailSettings, listStateRpc } from "../shared/contracts";
 import { formatAccountDisplayLabel, formatAccountEmailLabel } from "../shared/format";
+import { normalizeSyncPreset } from "../shared/settings";
 import {
-  applyAiAccessLevel,
-  normalizeSyncPreset,
-  resolveAiAccessLevel,
-  type AiAccessLevel,
-} from "../shared/settings";
+  deriveAiPermissionModeFromActions,
+  EMAIL_PERMISSION_CHIPS,
+  isPermissionChipActive,
+  resolveGlobalAiAllowedActions,
+  togglePermissionChip,
+  type PermissionChipId,
+} from "../shared/triggers";
 import {
   computeNextAiAllowedAccountIds,
   resolveAiAccountWhitelistState,
@@ -179,7 +182,10 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
   };
 
   const syncPreset = normalizeSyncPreset(values.syncIntervalMinutes);
-  const aiAccessLevel = resolveAiAccessLevel(values.aiToolsEnabled, values.aiPermissionMode);
+  const effectiveAiAllowedActions = resolveGlobalAiAllowedActions(
+    values.aiPermissionMode,
+    values.aiAllowedActions,
+  );
 
   const handleSelectSyncPreset = (val: string) => {
     if (settings.saving) return;
@@ -190,17 +196,36 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
     }
   };
 
-  const handleSelectAiAccess = (next: AiAccessLevel) => {
+  const handleToggleAiEnabled = (next: boolean) => {
     if (settings.saving) return;
-    if (next !== "off" && next !== "read_only" && next !== "draft_only" && next !== "full") {
-      return;
+    if (next !== values.aiToolsEnabled) {
+      void persist({ ...values, aiToolsEnabled: next });
     }
-    const patch = applyAiAccessLevel(values.aiPermissionMode, next);
-    if (
-      patch.aiToolsEnabled !== values.aiToolsEnabled ||
-      patch.aiPermissionMode !== values.aiPermissionMode
-    ) {
-      void persist({ ...values, ...patch });
+  };
+
+  const handleToggleGlobalPermissionChip = (chipId: PermissionChipId) => {
+    if (settings.saving) return;
+    const nextActions = togglePermissionChip(effectiveAiAllowedActions, chipId);
+    const nextMode = deriveAiPermissionModeFromActions(nextActions);
+    void persist({
+      ...values,
+      aiAllowedActions: nextActions,
+      aiPermissionMode: nextMode,
+    });
+  };
+
+  const permissionChipLabel = (chipId: PermissionChipId): string => {
+    switch (chipId) {
+      case "move":
+        return t("triggers.permMove");
+      case "mark_read":
+        return t("triggers.permMarkRead");
+      case "star":
+        return t("triggers.permStar");
+      case "save_draft":
+        return t("triggers.permSaveDraft");
+      case "send_mail":
+        return t("triggers.permSendMail");
     }
   };
 
@@ -224,7 +249,7 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
       isAccountsLoading || isAccountsError,
     );
   const showAiAccountScope =
-    aiAccessLevel !== "off" &&
+    values.aiToolsEnabled &&
     (isAccountsLoading || isAccountsError || accounts.length > 1 || hasStaleEmptyWhitelist);
   const aiAllowedAccountsHint =
     hasStaleEmptyWhitelist && accounts.length === 0
@@ -305,19 +330,59 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
 
       <SettingsSection title={t("settings.sectionAi")}>
         <SettingsCard>
-          <SettingsSelect<AiAccessLevel>
-            label={t("settings.aiPermissionMode")}
-            hint={t("settings.aiPermissionModeHint")}
-            value={aiAccessLevel}
-            options={[
-              { label: t("settings.aiModeOff"), value: "off" },
-              { label: t("settings.aiModeReadOnly"), value: "read_only" },
-              { label: t("settings.aiModeDraftOnly"), value: "draft_only" },
-              { label: t("settings.aiModeFull"), value: "full" },
-            ]}
+          <SettingsSwitch
+            label={t("settings.aiToolsEnabled")}
+            hint={t("settings.aiToolsEnabledHint")}
+            value={values.aiToolsEnabled}
             disabled={settings.saving}
-            onValueChange={handleSelectAiAccess}
+            onValueChange={handleToggleAiEnabled}
           />
+
+          {values.aiToolsEnabled ? (
+            <SettingsRow
+              label={t("settings.aiPermissionMode")}
+              hint={t("settings.aiAllowedActionsHint")}
+            >
+              <View style={[styles.accountChipWrap, { opacity: settings.saving ? 0.5 : 1 }]}>
+                {EMAIL_PERMISSION_CHIPS.map((chip) => {
+                  const selected = isPermissionChipActive(effectiveAiAllowedActions, chip.id);
+                  return (
+                    <Pressable
+                      key={chip.id}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      disabled={settings.saving}
+                      onPress={() => handleToggleGlobalPermissionChip(chip.id)}
+                      style={[
+                        styles.accountChip,
+                        {
+                          backgroundColor: selected
+                            ? theme.colors.accent
+                            : theme.colors.surface0,
+                          borderColor: selected ? theme.colors.accent : theme.colors.border,
+                        },
+                      ]}
+                    >
+                      {selected ? (
+                        <Icon name="Check" size={12} color={theme.colors.accentForeground} />
+                      ) : null}
+                      <Text
+                        style={{
+                          color: selected
+                            ? theme.colors.accentForeground
+                            : theme.colors.foreground,
+                          fontSize: fontSizeSm,
+                          fontWeight: selected ? "600" : "400",
+                        }}
+                      >
+                        {permissionChipLabel(chip.id)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </SettingsRow>
+          ) : null}
 
           {showAiAccountScope ? (
             <SettingsRow label={t("settings.aiAllowedAccounts")} hint={aiAllowedAccountsHint}>

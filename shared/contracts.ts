@@ -33,6 +33,16 @@ export const MessageListStyleSchema = z.enum(["table", "cards"]);
 export const MailFormatSchema = z.enum(["html", "txt", "eml"]);
 export const ExportFormatSchema = z.enum(["eml"]);
 export const AiPermissionModeSchema = z.enum(["read_only", "draft_only", "full"]);
+export const TriggerActionSchema = z.enum([
+  "move",
+  "mark_read",
+  "star",
+  "flag",
+  "save_draft",
+  "send",
+  "reply",
+  "forward",
+]);
 export const SafeAccountIdSchema = z
   .string()
   .trim()
@@ -49,6 +59,14 @@ export type MessageListStyle = z.infer<typeof MessageListStyleSchema>;
 export type MailFormat = z.infer<typeof MailFormatSchema>;
 export type ExportFormat = z.infer<typeof ExportFormatSchema>;
 export type AiPermissionMode = z.infer<typeof AiPermissionModeSchema>;
+export type TriggerAction = z.infer<typeof TriggerActionSchema>;
+
+export const DEFAULT_SAFE_TRIGGER_ACTIONS: readonly TriggerAction[] = [
+  "move",
+  "mark_read",
+  "star",
+  "save_draft",
+];
 
 export const FolderCountsSchema = z.object({
   inboxUnread: z.number().int().nonnegative(),
@@ -228,6 +246,7 @@ export const EmailSettings = defineSettings({
     unifiedFolders: z.boolean().default(false),
     aiToolsEnabled: z.boolean().default(true),
     aiPermissionMode: AiPermissionModeSchema.default("draft_only"),
+    aiAllowedActions: z.array(TriggerActionSchema).optional(),
     aiAllowBackgroundAgents: z.boolean().default(false),
     aiAllowedAccountIds: z.array(SafeAccountIdSchema).default([]),
   }),
@@ -602,22 +621,6 @@ export const TriggerNotifyPolicySchema = z.enum([
 ]);
 export type TriggerNotifyPolicy = z.infer<typeof TriggerNotifyPolicySchema>;
 
-export const TriggerActionSchema = z.enum([
-  "move",
-  "flag",
-  "save_draft",
-  "send",
-  "reply",
-  "forward",
-]);
-export type TriggerAction = z.infer<typeof TriggerActionSchema>;
-
-export const DEFAULT_SAFE_TRIGGER_ACTIONS: readonly TriggerAction[] = [
-  "move",
-  "flag",
-  "save_draft",
-];
-
 export const TriggerKeywordFieldSchema = z.enum([
   "from",
   "subject",
@@ -691,7 +694,7 @@ export const TriggerRuleSchema = z.object({
   executionMode: TriggerExecutionModeSchema.default("safe_triage"),
   allowedActions: z
     .array(TriggerActionSchema)
-    .default(["move", "flag", "save_draft"]),
+    .default(["move", "mark_read", "star", "save_draft"]),
   sessionMode: TriggerSessionModeSchema.default("fresh"),
   autoArchive: z.boolean().default(true),
   reuseAgentId: z.string().trim().min(1).nullable().optional(),
@@ -723,7 +726,7 @@ export const TriggerRuleInputSchema = z.object({
   executionMode: TriggerExecutionModeSchema.default("safe_triage"),
   allowedActions: z
     .array(TriggerActionSchema)
-    .default(["move", "flag", "save_draft"]),
+    .default(["move", "mark_read", "star", "save_draft"]),
   sessionMode: TriggerSessionModeSchema.default("fresh"),
   autoArchive: z.boolean().default(true),
   targetAgentId: z.string().trim().max(256).optional(),

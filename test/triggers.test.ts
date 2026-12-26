@@ -61,18 +61,28 @@ import {
   TRIGGER_RULE_TEMPLATES,
 } from "../shared/settings";
 import {
+  countActivePermissionChips,
+  deriveAiPermissionModeFromActions,
+  EMAIL_PERMISSION_CHIPS,
+  expandTriggerActions,
+  isPermissionChipActive,
+  isPermissionChipExceedingGlobal,
   matchesKeywordCondition,
   matchesTriggerRule,
   mergeKeywordTokens,
   normalizeKeywordConditions,
+  OUTBOUND_TRIGGER_ACTIONS,
   parseKeywordTokens,
   pruneTriggerRuns,
   renderTriggerUserPrompt,
   resolveAllowedEmailToolNames,
   resolveEffectiveTriggerActions,
+  resolveGlobalAiAllowedActions,
   resolveTriggerKeywordConditions,
   ruleUsesBodyKeywordFilter,
+  summarizeExceedingPermissionChips,
   summarizeTriggerKeywordFilters,
+  togglePermissionChip,
 } from "../shared/triggers";
 
 function makeMessage(overrides: Partial<MessageSummary> = {}): MessageSummary {
@@ -421,23 +431,32 @@ function createMockPaseo(options?: {
 // 1. Shared pure logic tests
 // ---------------------------------------------------------------------------
 
-test("resolveEffectiveTriggerActions enforces global AI permission ceiling", () => {
-  const all = ["move", "flag", "save_draft", "send", "reply", "forward"] as const;
+test("resolveEffectiveTriggerActions overrides global AI permissions while reporting exceedsGlobalActions", () => {
+  const allLegacy = ["move", "flag", "save_draft", "send", "reply", "forward"] as const;
+  const allExpanded = [
+    "move",
+    "mark_read",
+    "star",
+    "save_draft",
+    "send",
+    "reply",
+    "forward",
+  ] as const;
 
-  const readOnly = resolveEffectiveTriggerActions(all, "read_only");
-  assert.deepEqual(readOnly.effectiveActions, []);
-  assert.deepEqual(readOnly.cappedActions, [...all]);
-  assert.deepEqual(resolveAllowedEmailToolNames(readOnly.effectiveActions), [
+  const readOnly = resolveEffectiveTriggerActions(allLegacy, "read_only");
+  assert.deepEqual(readOnly.effectiveActions, [...allExpanded]);
+  assert.deepEqual(readOnly.exceedsGlobalActions, [...allExpanded]);
+  assert.deepEqual(resolveAllowedEmailToolNames([]), [
     "email_list_accounts",
     "email_list_messages",
     "email_get_message",
     "email_download_attachment",
   ]);
 
-  const draftOnly = resolveEffectiveTriggerActions(all, "draft_only");
-  assert.deepEqual(draftOnly.effectiveActions, ["move", "flag", "save_draft"]);
-  assert.deepEqual(draftOnly.cappedActions, ["send", "reply", "forward"]);
-  assert.deepEqual(resolveAllowedEmailToolNames(draftOnly.effectiveActions), [
+  const draftOnly = resolveEffectiveTriggerActions(allLegacy, "draft_only");
+  assert.deepEqual(draftOnly.effectiveActions, [...allExpanded]);
+  assert.deepEqual(draftOnly.exceedsGlobalActions, ["send", "reply", "forward"]);
+  assert.deepEqual(resolveAllowedEmailToolNames(["move", "mark_read", "star", "save_draft"]), [
     "email_list_accounts",
     "email_list_messages",
     "email_get_message",
@@ -446,9 +465,18 @@ test("resolveEffectiveTriggerActions enforces global AI permission ceiling", () 
     "email_save_draft",
   ]);
 
-  const full = resolveEffectiveTriggerActions(all, "full");
-  assert.deepEqual(full.effectiveActions, [...all]);
-  assert.deepEqual(full.cappedActions, []);
+  // Granular global aiAllowedActions comparison
+  const granularGlobal = resolveEffectiveTriggerActions(
+    ["move", "mark_read", "star"],
+    "draft_only",
+    ["mark_read"],
+  );
+  assert.deepEqual(granularGlobal.effectiveActions, ["move", "mark_read", "star"]);
+  assert.deepEqual(granularGlobal.exceedsGlobalActions, ["move", "star"]);
+
+  const full = resolveEffectiveTriggerActions(allLegacy, "full");
+  assert.deepEqual(full.effectiveActions, [...allExpanded]);
+  assert.deepEqual(full.exceedsGlobalActions, []);
   const fullTools = resolveAllowedEmailToolNames(full.effectiveActions);
   assert.ok(fullTools.includes("email_send"));
   assert.ok(fullTools.includes("email_reply"));
@@ -677,12 +705,13 @@ test("EmailAgentTools exempts Email trigger background agents from aiAllowBackgr
     assert.equal(ordinaryRes, undefined);
 
     // 2. Email trigger background agent IS allowed even when aiAllowBackgroundAgents = false,
-    //    and only receives tools matching its effective allowedActions ("move" only, no save_draft/send)
+    //    and receives all tools matching its rule allowedActions ("move" + "send"),
+    //    overriding global draft_only permission mode while still omitting save_draft
     const triggerMeta: EmailTriggerAgentMetadata = {
       runId: "run-42",
-      ruleId: "rule-move-only",
+      ruleId: "rule-move-send",
       executionMode: "safe_triage",
-      allowedActions: ["move", "send"], // "send" is capped by global draft_only
+      allowedActions: ["move", "send"], // "send" overrides global draft_only
       allowedAccountIds: [accountId],
       allowCascade: false,
       cascadeDepth: 0,
@@ -702,9 +731,9 @@ test("EmailAgentTools exempts Email trigger background agents from aiAllowBackgr
     const toolNames = triggerRes.tools.map((t: AgentToolDefinition) => t.name);
     assert.ok(toolNames.includes("email_update_messages"));
     assert.ok(!toolNames.includes("email_save_draft"));
-    assert.ok(!toolNames.includes("email_send"));
+    assert.ok(toolNames.includes("email_send"));
 
-    // 3. Granular enforcement inside email_update_messages: move succeeds, flag is denied
+    // 3. Granular enforcement inside email_update_messages: move succeeds, star/mark_read are denied
     const updateTool = triggerRes.tools.find(
       (t: AgentToolDefinition) => t.name === "email_update_messages",
     )!;
@@ -720,12 +749,19 @@ test("EmailAgentTools exempts Email trigger background agents from aiAllowBackgr
       signal: new AbortController().signal,
     } as unknown as AgentToolContext;
 
-    const flagDenied = await updateTool.execute(
+    const starDenied = await updateTool.execute(
       { items: [{ accountId, messageId: message.id }], starred: true },
       toolContext,
     );
-    assert.equal(flagDenied.isError, true);
-    assert.match(flagDenied.text ?? "", /does not allow "flag"/i);
+    assert.equal(starDenied.isError, true);
+    assert.match(starDenied.text ?? "", /does not allow "star"/i);
+
+    const readDenied = await updateTool.execute(
+      { items: [{ accountId, messageId: message.id }], read: true },
+      toolContext,
+    );
+    assert.equal(readDenied.isError, true);
+    assert.match(readDenied.text ?? "", /does not allow "mark_read"/i);
 
     const moveOk = await updateTool.execute(
       { items: [{ accountId, messageId: message.id }], folder: "spam" },
@@ -1558,15 +1594,22 @@ test("simplified settings helpers map legacy polling intervals, unified AI acces
   });
 
   assert.deepEqual(defaultActionsForAiMode("read_only"), []);
-  assert.deepEqual(defaultActionsForAiMode("draft_only"), ["move", "flag", "save_draft"]);
+  assert.deepEqual(defaultActionsForAiMode("draft_only"), [
+    "move",
+    "mark_read",
+    "star",
+    "save_draft",
+  ]);
   assert.deepEqual(defaultActionsForAiMode("full"), [
     "move",
-    "flag",
+    "mark_read",
+    "star",
     "save_draft",
     "send",
     "reply",
     "forward",
   ]);
+  assert.deepEqual(defaultActionsForAiMode("draft_only", ["mark_read"]), ["mark_read"]);
   assert.deepEqual(
     TRIGGER_RULE_TEMPLATES.map((t) => t.id),
     ["spam_triage", "important_alert", "draft_reply", "custom"],
@@ -1674,12 +1717,18 @@ test("Plan C architecture separates simplified 5-item SettingsScreen from dedica
   assert.ok(!settingsSrc.includes("aiAllowBackgroundAgents"));
   assert.ok(!settingsSrc.includes("customInput"));
   assert.ok(settingsSrc.includes("normalizeSyncPreset"));
-  assert.ok(settingsSrc.includes("resolveAiAccessLevel"));
+  assert.ok(settingsSrc.includes("resolveGlobalAiAllowedActions"));
+  assert.ok(settingsSrc.includes("EMAIL_PERMISSION_CHIPS"));
 
-  // AutomationsModal exposes 2 tabs (rules + runs), templates, and collapsible advanced options
+  // AutomationsModal exposes 2 tabs (rules + runs), templates, and Version A Advanced Options
   assert.ok(automationsSrc.includes("export function AutomationsModal"));
   assert.ok(automationsSrc.includes("TRIGGER_RULE_TEMPLATES"));
   assert.ok(automationsSrc.includes('t("triggers.advancedTitle")'));
+  assert.ok(automationsSrc.includes("EMAIL_PERMISSION_CHIPS"));
+  assert.ok(automationsSrc.includes('t("triggers.runModeSingleTitle")'));
+  assert.ok(automationsSrc.includes('t("triggers.runModeMemoryTitle")'));
+  assert.ok(automationsSrc.includes('t("triggers.runModeAdvancedTitle")'));
+  assert.ok(automationsSrc.includes('t("triggers.moreTechTitle")'));
   assert.ok(!automationsSrc.includes("maxConcurrencyLabel"));
   assert.ok(!automationsSrc.includes("maxPerSyncBatchLabel"));
   assert.ok(!automationsSrc.includes("defaultTimeoutLabel"));
@@ -1687,12 +1736,13 @@ test("Plan C architecture separates simplified 5-item SettingsScreen from dedica
   // EmailScreen mounts AutomationsModal once and exposes dedicated command & sidebar entry
   assert.equal((emailScreenSrc.match(/<AutomationsModal/g) ?? []).length, 1);
   assert.ok(emailScreenSrc.includes("openAutomationsModal"));
+  assert.ok(emailScreenSrc.includes("aiAllowedActions={aiAllowedActions}"));
   assert.ok(indexClientSrc.includes('id: "open-email-automations"'));
 
-  // Contextual conflict hints (manual sync + permission ceiling) surfaced outside collapsed Advanced
+  // Contextual conflict hints (manual sync + override global permissions) surfaced outside collapsed Advanced
   assert.ok(automationsSrc.includes('t("triggers.manualSyncWarning")'));
   assert.ok(automationsSrc.includes('t("triggers.enableAutoSyncAction")'));
-  assert.ok(automationsSrc.includes("!showAdvanced && cappedActions.length > 0"));
+  assert.ok(automationsSrc.includes("!showAdvanced && exceedsGlobalActions.length > 0"));
   assert.ok(emailScreenSrc.includes("onEnableAutoSync"));
 });
 
@@ -3829,7 +3879,7 @@ test("Issue #8 & #9: provider/model validation, reuse_own permission upgrade, an
       filter: { accountIds: [], flagChange: "starred" },
       prompt: "Organize.",
       executionMode: "safe_triage",
-      allowedActions: ["move", "flag", "save_draft"],
+      allowedActions: [],
       sessionMode: "reuse_own",
       autoArchive: false,
       stopOnMatch: false,
@@ -3838,7 +3888,7 @@ test("Issue #8 & #9: provider/model validation, reuse_own permission upgrade, an
       timeoutSeconds: 120,
     });
 
-    // Run #1 under read_only -> creates agent-1 with only read tools in toolPolicy
+    // Run #1 with rule allowedActions: [] -> creates agent-1 with only read tools in toolPolicy
     await service.updateMessage({ accountId, id: message.id, starred: true });
     await engine.waitForIdle();
     assert.equal(mock.createdAgents.length, 1);
@@ -3849,16 +3899,33 @@ test("Issue #8 & #9: provider/model validation, reuse_own permission upgrade, an
     assert.ok(!firstPreapproved.includes("email_update_messages"));
     assert.ok(!firstPreapproved.includes("email_save_draft"));
 
-    // Upgrade global AI permission to draft_only!
-    aiConfig.aiPermissionMode = "draft_only";
+    // Upgrade the rule's allowedActions while global AI stays read_only!
+    // Trigger rule overrides global AI permissions AND invalidates/recreates the reused session.
+    await engine.saveRule({
+      id: rule.id,
+      name: rule.name,
+      enabled: true,
+      event: "on_flag_change",
+      includeRemoteSync: false,
+      filter: { accountIds: [], flagChange: "starred" },
+      prompt: "Organize.",
+      executionMode: "safe_triage",
+      allowedActions: ["move", "mark_read", "star", "save_draft"],
+      sessionMode: "reuse_own",
+      autoArchive: false,
+      stopOnMatch: false,
+      allowCascade: false,
+      notifyPolicy: "silent",
+      timeoutSeconds: 120,
+    });
+    assert.ok(mock.archivedIds.includes(firstAgentId));
 
-    // Run #2 -> detects permission upgrade, archives agent-1, creates agent-2 with upgraded toolPolicy!
+    // Run #2 under global read_only -> creates agent-2 with upgraded toolPolicy overriding global read_only!
     await service.updateMessage({ accountId, id: message.id, starred: false });
     await service.updateMessage({ accountId, id: message.id, starred: true });
     await engine.waitForIdle();
 
     assert.equal(mock.createdAgents.length, 2);
-    assert.ok(mock.archivedIds.includes(firstAgentId));
     const secondAgentId = mock.createdAgents[1].agentId;
     const secondPreapproved = (
       (mock.createdAgents[1].options as PaseoAgentCreateOptions).config.toolPolicy?.preapproved ?? []
@@ -3869,7 +3936,7 @@ test("Issue #8 & #9: provider/model validation, reuse_own permission upgrade, an
     const state = await engine.getState();
     assert.equal(state.rules.find((r) => r.id === rule.id)?.reuseAgentId, secondAgentId);
 
-    // Run #3 still under draft_only -> reuses agent-2 without recreating!
+    // Run #3 with unchanged rule -> reuses agent-2 without recreating!
     await service.updateMessage({ accountId, id: message.id, starred: false });
     await service.updateMessage({ accountId, id: message.id, starred: true });
     await engine.waitForIdle();
@@ -5244,6 +5311,212 @@ test("EmailTriggerEngine reuse_own cleanup archives plugin-owned temp workspaces
     } finally {
       engine.dispose();
     }
+  } finally {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Unified 5-action permission helpers: expansion, global fallback, mode derivation, and Send Mail chip mapping", () => {
+  // 1. expandTriggerActions expands legacy "flag" into ["mark_read", "star"] and deduplicates
+  assert.deepEqual(expandTriggerActions(["move", "flag", "star", "move"]), [
+    "move",
+    "mark_read",
+    "star",
+  ]);
+  assert.deepEqual(expandTriggerActions(["flag"]), ["mark_read", "star"]);
+  assert.deepEqual(OUTBOUND_TRIGGER_ACTIONS, ["send", "reply", "forward"]);
+
+  // 2. resolveGlobalAiAllowedActions falls back to legacy aiPermissionMode when aiAllowedActions is undefined
+  assert.deepEqual(resolveGlobalAiAllowedActions("read_only", undefined), []);
+  assert.deepEqual(resolveGlobalAiAllowedActions("draft_only", undefined), [
+    "move",
+    "mark_read",
+    "star",
+    "save_draft",
+  ]);
+  assert.deepEqual(resolveGlobalAiAllowedActions("full", undefined), [
+    "move",
+    "mark_read",
+    "star",
+    "save_draft",
+    "send",
+    "reply",
+    "forward",
+  ]);
+
+  // Explicit aiAllowedActions (including empty [] for read-only and legacy "flag") takes precedence
+  assert.deepEqual(resolveGlobalAiAllowedActions("full", []), []);
+  assert.deepEqual(resolveGlobalAiAllowedActions("read_only", ["flag", "save_draft"]), [
+    "mark_read",
+    "star",
+    "save_draft",
+  ]);
+
+  // 3. deriveAiPermissionModeFromActions maps granular actions back to legacy 3-tier mode
+  assert.equal(deriveAiPermissionModeFromActions([]), "read_only");
+  assert.equal(deriveAiPermissionModeFromActions(["mark_read"]), "draft_only");
+  assert.equal(deriveAiPermissionModeFromActions(["flag"]), "draft_only");
+  assert.equal(deriveAiPermissionModeFromActions(["save_draft"]), "draft_only");
+  assert.equal(deriveAiPermissionModeFromActions(["reply"]), "full");
+  assert.equal(deriveAiPermissionModeFromActions(["move", "send"]), "full");
+
+  // 4. 5-chip toggle model (Move, Mark Read, Star, Save Draft, Send Mail)
+  assert.equal(EMAIL_PERMISSION_CHIPS.length, 5);
+  let actions = togglePermissionChip([], "send_mail");
+  assert.deepEqual(actions, ["send", "reply", "forward"]);
+  assert.equal(isPermissionChipActive(actions, "send_mail"), true);
+  assert.equal(countActivePermissionChips(actions), 1);
+
+  // Toggling send_mail off removes all 3 outbound actions
+  actions = togglePermissionChip(actions, "send_mail");
+  assert.deepEqual(actions, []);
+
+  // Partial legacy outbound subset (e.g. ["reply"]) displays send_mail active and toggles off cleanly
+  assert.equal(isPermissionChipActive(["reply"], "send_mail"), true);
+  assert.deepEqual(togglePermissionChip(["move", "reply"], "send_mail"), ["move"]);
+
+  // Legacy "flag" activates both mark_read and star independently; unchecking star keeps mark_read
+  assert.equal(isPermissionChipActive(["flag"], "mark_read"), true);
+  assert.equal(isPermissionChipActive(["flag"], "star"), true);
+  assert.deepEqual(togglePermissionChip(["flag"], "star"), ["mark_read"]);
+
+  // Exceeds-global chip summarization collapses send/reply/forward into a single "send_mail"
+  const { exceedsGlobalActions } = resolveEffectiveTriggerActions(
+    ["move", "mark_read", "star", "send", "reply", "forward"],
+    "draft_only",
+    ["mark_read"],
+  );
+  assert.deepEqual(summarizeExceedingPermissionChips(exceedsGlobalActions), [
+    "move",
+    "star",
+    "send_mail",
+  ]);
+  assert.equal(
+    isPermissionChipExceedingGlobal(["move", "mark_read", "send"], exceedsGlobalActions, "send_mail"),
+    true,
+  );
+  assert.equal(
+    isPermissionChipExceedingGlobal(["move", "mark_read", "send"], exceedsGlobalActions, "mark_read"),
+    false,
+  );
+});
+
+test("Granular mark_read vs star vs legacy flag enforcement and trigger override of global read_only/draft_only", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-trg-granular-"));
+  const service = new EmailService({
+    dataDir: dir,
+    imapOps: {
+      updateImapFlags: async () => {},
+      moveImapMessage: async () => null,
+      appendImapDraft: async () => null,
+    },
+  });
+
+  try {
+    const { accountId, message } = await seedAccountAndMessage(service, {
+      message: { id: "msg-gran", folder: "inbox", read: false, starred: false },
+    });
+
+    // Global AI is strictly read_only (aiAllowedActions: []), yet trigger rules override at runtime
+    const agentTools = new EmailAgentTools(service, {
+      aiToolsEnabled: true,
+      aiPermissionMode: "read_only",
+      aiAllowedActions: [],
+      aiAllowBackgroundAgents: false,
+      aiAllowedAccountIds: [accountId],
+    });
+
+    const makeCtx = (allowedActions: readonly ("move" | "mark_read" | "star" | "flag" | "save_draft" | "send" | "reply" | "forward")[]) =>
+      ({
+        agent: {
+          id: "agent-gran",
+          background: true,
+          cwd: dir,
+          metadata: {
+            [EMAIL_TRIGGER_METADATA_KEY]: {
+              runId: "run-gran",
+              ruleId: "rule-gran",
+              executionMode: "safe_triage",
+              allowedActions: [...allowedActions],
+              allowedAccountIds: [accountId],
+              allowCascade: false,
+              cascadeDepth: 0,
+            },
+          },
+        },
+        paseo: {} as PaseoApi,
+        notifications: {} as PluginNotifications,
+        signal: new AbortController().signal,
+      }) as unknown as AgentToolContext;
+
+    const updateTool = agentTools.buildToolsByName(new Set(["email_update_messages"]))[0]!;
+    const draftTool = agentTools.buildToolsByName(new Set(["email_save_draft"]))[0]!;
+
+    // 1. Trigger with ONLY ["mark_read"]: read succeeds (overriding global read_only), star & move denied
+    const readOk = await updateTool.execute(
+      { items: [{ accountId, messageId: message.id }], read: true },
+      makeCtx(["mark_read"]),
+    );
+    assert.notEqual(readOk.isError, true);
+
+    const starDenied = await updateTool.execute(
+      { items: [{ accountId, messageId: message.id }], starred: true },
+      makeCtx(["mark_read"]),
+    );
+    assert.equal(starDenied.isError, true);
+    assert.match(starDenied.text ?? "", /does not allow "star"/i);
+
+    const moveDenied = await updateTool.execute(
+      { items: [{ accountId, messageId: message.id }], folder: "archive" },
+      makeCtx(["mark_read"]),
+    );
+    assert.equal(moveDenied.isError, true);
+    assert.match(moveDenied.text ?? "", /does not allow "move"/i);
+
+    // 2. Trigger with ONLY ["star"]: star succeeds, read denied
+    const starOk = await updateTool.execute(
+      { items: [{ accountId, messageId: message.id }], starred: true },
+      makeCtx(["star"]),
+    );
+    assert.notEqual(starOk.isError, true);
+
+    const readDenied = await updateTool.execute(
+      { items: [{ accountId, messageId: message.id }], read: false },
+      makeCtx(["star"]),
+    );
+    assert.equal(readDenied.isError, true);
+    assert.match(readDenied.text ?? "", /does not allow "mark_read"/i);
+
+    // 3. Trigger with legacy ["flag"]: BOTH mark_read and star succeed, move still denied
+    const legacyBothOk = await updateTool.execute(
+      { items: [{ accountId, messageId: message.id }], read: false, starred: false },
+      makeCtx(["flag"]),
+    );
+    assert.notEqual(legacyBothOk.isError, true);
+
+    const legacyMoveDenied = await updateTool.execute(
+      { items: [{ accountId, messageId: message.id }], folder: "archive" },
+      makeCtx(["flag"]),
+    );
+    assert.equal(legacyMoveDenied.isError, true);
+    assert.match(legacyMoveDenied.text ?? "", /does not allow "move"/i);
+
+    // 4. Trigger with ["save_draft"] overrides global read_only
+    const draftOk = await draftTool.execute(
+      { accountId, to: ["alice@example.com"], subject: "Auto draft", text: "Hello" },
+      makeCtx(["save_draft"]),
+    );
+    assert.notEqual(draftOk.isError, true);
+
+    // 5. Global aiToolsEnabled=false master switch still blocks all trigger tools
+    agentTools.configure({ aiToolsEnabled: false });
+    const masterDisabled = await updateTool.execute(
+      { items: [{ accountId, messageId: message.id }], read: true },
+      makeCtx(["mark_read"]),
+    );
+    assert.equal(masterDisabled.isError, true);
+    assert.match(masterDisabled.text ?? "", /disabled/i);
   } finally {
     service.dispose();
     await rm(dir, { recursive: true, force: true });

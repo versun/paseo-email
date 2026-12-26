@@ -200,52 +200,178 @@ export function matchesKeywordCondition(
   }
 }
 
-const MODE_RANK: Record<AiPermissionMode, number> = {
-  read_only: 0,
-  draft_only: 1,
-  full: 2,
-};
+export const OUTBOUND_TRIGGER_ACTIONS = ["send", "reply", "forward"] as const;
 
-const ACTION_REQUIRED_MODE: Record<TriggerAction, AiPermissionMode> = {
-  move: "draft_only",
-  flag: "draft_only",
-  save_draft: "draft_only",
-  send: "full",
-  reply: "full",
-  forward: "full",
-};
+export type CanonicalTriggerAction = Exclude<TriggerAction, "flag">;
 
-export interface EffectiveTriggerActionsResult {
-  effectiveActions: TriggerAction[];
-  cappedActions: TriggerAction[];
+const CANONICAL_ACTION_ORDER: readonly CanonicalTriggerAction[] = [
+  "move",
+  "mark_read",
+  "star",
+  "save_draft",
+  "send",
+  "reply",
+  "forward",
+];
+
+const OUTBOUND_ACTION_SET: ReadonlySet<string> = new Set(OUTBOUND_TRIGGER_ACTIONS);
+
+/**
+ * Expands legacy `"flag"` into granular `["mark_read", "star"]` and deduplicates cleanly
+ * while preserving a stable canonical order for newly added/expanded actions.
+ */
+export function expandTriggerActions(actions: readonly TriggerAction[]): TriggerAction[] {
+  const result: TriggerAction[] = [];
+  const seen = new Set<TriggerAction>();
+  const add = (action: TriggerAction) => {
+    if (seen.has(action)) return;
+    seen.add(action);
+    result.push(action);
+  };
+  for (const action of actions) {
+    if (action === "flag") {
+      add("mark_read");
+      add("star");
+    } else {
+      add(action);
+    }
+  }
+  return result;
 }
 
 /**
- * Intersects a rule's requested actions with the global AI permission ceiling.
- * Returns both the actions that will actually be granted and any actions blocked
- * by `globalPermissionMode`.
+ * Resolves the effective global AI allowed email actions.
+ * When `aiAllowedActions` is explicitly saved (including `[]` for read-only), uses its
+ * expanded value; when `undefined` (legacy stored settings), derives from `aiPermissionMode`.
+ */
+export function resolveGlobalAiAllowedActions(
+  aiPermissionMode: AiPermissionMode,
+  aiAllowedActions?: readonly TriggerAction[],
+): TriggerAction[] {
+  if (aiAllowedActions !== undefined) {
+    return expandTriggerActions(aiAllowedActions);
+  }
+  if (aiPermissionMode === "read_only") return [];
+  if (aiPermissionMode === "full") {
+    return ["move", "mark_read", "star", "save_draft", "send", "reply", "forward"];
+  }
+  return ["move", "mark_read", "star", "save_draft"];
+}
+
+/**
+ * Derives the legacy 3-tier `AiPermissionMode` from a granular action list so older
+ * summaries and backward-compatible persisted settings remain in sync.
+ */
+export function deriveAiPermissionModeFromActions(
+  actions: readonly TriggerAction[],
+): AiPermissionMode {
+  const expanded = expandTriggerActions(actions);
+  if (expanded.some((action) => OUTBOUND_ACTION_SET.has(action))) {
+    return "full";
+  }
+  if (expanded.length > 0) {
+    return "draft_only";
+  }
+  return "read_only";
+}
+
+export type PermissionChipId = "move" | "mark_read" | "star" | "save_draft" | "send_mail";
+
+export interface PermissionChipSpec {
+  readonly id: PermissionChipId;
+  readonly actions: readonly TriggerAction[];
+}
+
+export const EMAIL_PERMISSION_CHIPS: readonly PermissionChipSpec[] = [
+  { id: "move", actions: ["move"] },
+  { id: "mark_read", actions: ["mark_read"] },
+  { id: "star", actions: ["star"] },
+  { id: "save_draft", actions: ["save_draft"] },
+  { id: "send_mail", actions: OUTBOUND_TRIGGER_ACTIONS },
+];
+
+export function isPermissionChipActive(
+  actions: readonly TriggerAction[],
+  chipId: PermissionChipId,
+): boolean {
+  const spec = EMAIL_PERMISSION_CHIPS.find((c) => c.id === chipId);
+  if (!spec) return false;
+  const expanded = new Set(expandTriggerActions(actions));
+  return spec.actions.some((a) => expanded.has(a));
+}
+
+export function togglePermissionChip(
+  actions: readonly TriggerAction[],
+  chipId: PermissionChipId,
+): TriggerAction[] {
+  const spec = EMAIL_PERMISSION_CHIPS.find((c) => c.id === chipId);
+  if (!spec) return expandTriggerActions(actions);
+  const expanded = new Set(expandTriggerActions(actions));
+  const active = spec.actions.some((a) => expanded.has(a));
+  if (active) {
+    for (const a of spec.actions) expanded.delete(a);
+  } else {
+    for (const a of spec.actions) expanded.add(a);
+  }
+  return CANONICAL_ACTION_ORDER.filter((a) => expanded.has(a));
+}
+
+export function isPermissionChipExceedingGlobal(
+  actions: readonly TriggerAction[],
+  exceedsGlobalActions: readonly TriggerAction[],
+  chipId: PermissionChipId,
+): boolean {
+  const spec = EMAIL_PERMISSION_CHIPS.find((c) => c.id === chipId);
+  if (!spec) return false;
+  if (!isPermissionChipActive(actions, chipId)) return false;
+  const exceedSet = new Set(expandTriggerActions(exceedsGlobalActions));
+  return spec.actions.some((a) => exceedSet.has(a));
+}
+
+export function summarizeExceedingPermissionChips(
+  exceedsGlobalActions: readonly TriggerAction[],
+): PermissionChipId[] {
+  const exceedSet = new Set(expandTriggerActions(exceedsGlobalActions));
+  const chips: PermissionChipId[] = [];
+  for (const spec of EMAIL_PERMISSION_CHIPS) {
+    if (spec.actions.some((a) => exceedSet.has(a))) {
+      chips.push(spec.id);
+    }
+  }
+  return chips;
+}
+
+export function countActivePermissionChips(actions: readonly TriggerAction[]): number {
+  let count = 0;
+  for (const spec of EMAIL_PERMISSION_CHIPS) {
+    if (isPermissionChipActive(actions, spec.id)) count += 1;
+  }
+  return count;
+}
+
+export interface EffectiveTriggerActionsResult {
+  effectiveActions: TriggerAction[];
+  exceedsGlobalActions: TriggerAction[];
+}
+
+/**
+ * Resolves a trigger rule's effective allowed actions.
+ * Trigger rules automatically override global AI permissions at runtime (`effectiveActions`
+ * contains all expanded `requestedActions`), while `exceedsGlobalActions` reports any
+ * actions not currently permitted by global AI settings so the UI can warn clearly.
  */
 export function resolveEffectiveTriggerActions(
   requestedActions: readonly TriggerAction[],
   globalPermissionMode: AiPermissionMode,
+  globalAllowedActions?: readonly TriggerAction[],
 ): EffectiveTriggerActionsResult {
-  const globalRank = MODE_RANK[globalPermissionMode];
-  const seen = new Set<TriggerAction>();
-  const effectiveActions: TriggerAction[] = [];
-  const cappedActions: TriggerAction[] = [];
+  const effectiveActions = expandTriggerActions(requestedActions);
+  const globalSet = new Set(
+    resolveGlobalAiAllowedActions(globalPermissionMode, globalAllowedActions),
+  );
+  const exceedsGlobalActions = effectiveActions.filter((action) => !globalSet.has(action));
 
-  for (const action of requestedActions) {
-    if (seen.has(action)) continue;
-    seen.add(action);
-    const reqRank = MODE_RANK[ACTION_REQUIRED_MODE[action]];
-    if (globalRank >= reqRank) {
-      effectiveActions.push(action);
-    } else {
-      cappedActions.push(action);
-    }
-  }
-
-  return { effectiveActions, cappedActions };
+  return { effectiveActions, exceedsGlobalActions };
 }
 
 export const TRIGGER_READ_TOOL_NAMES = [
@@ -263,10 +389,10 @@ export const TRIGGER_READ_TOOL_NAMES = [
 export function resolveAllowedEmailToolNames(
   effectiveActions: readonly TriggerAction[],
 ): string[] {
-  const actionSet = new Set(effectiveActions);
+  const actionSet = new Set(expandTriggerActions(effectiveActions));
   const tools: string[] = [...TRIGGER_READ_TOOL_NAMES];
 
-  if (actionSet.has("move") || actionSet.has("flag")) {
+  if (actionSet.has("move") || actionSet.has("mark_read") || actionSet.has("star")) {
     tools.push("email_update_messages");
   }
   if (actionSet.has("save_draft")) {

@@ -50,6 +50,7 @@ export default function contribute(server: PluginServerContext) {
       agentTools.configure({
         aiToolsEnabled: state.values.aiToolsEnabled,
         aiPermissionMode: state.values.aiPermissionMode,
+        aiAllowedActions: state.values.aiAllowedActions,
         // Plan C CoC: general background agents are always disabled;
         // background email automation is explicitly authorized via Email Automations rules.
         aiAllowBackgroundAgents: false,

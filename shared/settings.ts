@@ -4,6 +4,7 @@ import type {
   TriggerEventType,
   TriggerNotifyPolicy,
 } from "./contracts";
+import { resolveGlobalAiAllowedActions } from "./triggers";
 
 export type SyncPresetMinutes = 5 | 15 | 0;
 
@@ -74,31 +75,32 @@ export const TRIGGER_RULE_TEMPLATES: readonly TriggerTemplateSpec[] = [
   {
     id: "spam_triage",
     event: "on_receive",
-    allowedActions: ["move", "flag"],
+    allowedActions: ["move", "mark_read"],
     notifyPolicy: "on_error",
   },
   {
     id: "important_alert",
     event: "on_receive",
-    allowedActions: ["flag"],
+    allowedActions: ["star"],
     notifyPolicy: "on_action",
   },
   {
     id: "draft_reply",
     event: "on_receive",
-    allowedActions: ["save_draft", "flag"],
+    allowedActions: ["save_draft", "mark_read"],
     notifyPolicy: "on_action",
   },
   {
     id: "custom",
     event: "on_receive",
-    allowedActions: ["move", "flag", "save_draft"],
+    allowedActions: ["move", "mark_read", "star", "save_draft"],
     notifyPolicy: "on_error",
   },
 ];
 
-export function defaultActionsForAiMode(mode: AiPermissionMode): TriggerAction[] {
-  if (mode === "read_only") return [];
-  if (mode === "full") return ["move", "flag", "save_draft", "send", "reply", "forward"];
-  return ["move", "flag", "save_draft"];
+export function defaultActionsForAiMode(
+  mode: AiPermissionMode,
+  aiAllowedActions?: readonly TriggerAction[],
+): TriggerAction[] {
+  return resolveGlobalAiAllowedActions(mode, aiAllowedActions);
 }

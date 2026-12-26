@@ -31,8 +31,12 @@ import {
   type LinkWarningReason,
 } from "../shared/html-doc";
 import {
+  deriveAiPermissionModeFromActions,
+  expandTriggerActions,
+  OUTBOUND_TRIGGER_ACTIONS,
   resolveAllowedEmailToolNames,
   resolveEffectiveTriggerActions,
+  resolveGlobalAiAllowedActions,
 } from "../shared/triggers";
 import type { EmailEventOrigin, EmailService } from "./service";
 
@@ -89,7 +93,7 @@ export function parseEmailTriggerMetadata(
     runId,
     ruleId: obj.ruleId.trim(),
     executionMode,
-    allowedActions,
+    allowedActions: expandTriggerActions(allowedActions),
     allowedAccountIds,
     allowCascade: obj.allowCascade === true,
     cascadeDepth,
@@ -99,6 +103,7 @@ export function parseEmailTriggerMetadata(
 export interface EmailAiConfig {
   aiToolsEnabled: boolean;
   aiPermissionMode: AiPermissionMode;
+  aiAllowedActions?: TriggerAction[];
   aiAllowBackgroundAgents: boolean;
   aiAllowedAccountIds: string[];
 }
@@ -223,16 +228,28 @@ export interface AiEmailPrivacySummary {
   }>;
 }
 
+const OUTBOUND_ACTION_SET: ReadonlySet<string> = new Set(OUTBOUND_TRIGGER_ACTIONS);
+
+export function resolveEffectiveAiActions(
+  config: EmailAiConfig,
+  isBackground: boolean,
+): TriggerAction[] | null {
+  if (!config.aiToolsEnabled) return null;
+  if (isBackground && !config.aiAllowBackgroundAgents) return null;
+  const actions = resolveGlobalAiAllowedActions(config.aiPermissionMode, config.aiAllowedActions);
+  if (isBackground) {
+    return actions.filter((action) => !OUTBOUND_ACTION_SET.has(action));
+  }
+  return actions;
+}
+
 export function resolveEffectiveAiMode(
   config: EmailAiConfig,
   isBackground: boolean,
 ): AiPermissionMode | null {
-  if (!config.aiToolsEnabled) return null;
-  if (isBackground && !config.aiAllowBackgroundAgents) return null;
-  if (isBackground && config.aiPermissionMode === "full") {
-    return "draft_only";
-  }
-  return config.aiPermissionMode;
+  const effectiveActions = resolveEffectiveAiActions(config, isBackground);
+  if (effectiveActions === null) return null;
+  return deriveAiPermissionModeFromActions(effectiveActions);
 }
 
 function errorMessage(err: unknown): string {
@@ -860,13 +877,19 @@ function assertValidRecipients(
 export function buildEmailSystemPrompt(
   effectiveMode: AiPermissionMode,
   isBackground: boolean,
+  effectiveActions?: readonly TriggerAction[],
 ): string {
+  const actions = expandTriggerActions(
+    effectiveActions ?? resolveGlobalAiAllowedActions(effectiveMode),
+  );
+  const actionsDetail =
+    actions.length > 0 ? ` Permitted write actions: ${actions.join(", ")}.` : "";
   const modeSummary =
     effectiveMode === "read_only"
       ? "Current email permission: read_only (read, search, sync, and download attachments only; you cannot modify folders/flags, save drafts, or send mail)."
       : effectiveMode === "draft_only"
-        ? `Current email permission: draft_only${isBackground ? " (background agent cap)" : ""} (you can read, search, sync, organize read/starred/folders, and save drafts, but you cannot send email directly — save drafts with email_save_draft and tell the user to review and send them in Paseo Email).`
-        : "Current email permission: full (you can read, organize, draft, and send/reply/forward email). Before sending external email, confirm recipients, sender address, subject, and body summary with the user unless they explicitly asked to send immediately with unambiguous details; when uncertain, save a draft first and send by draftId after approval.";
+        ? `Current email permission: draft_only${isBackground ? " (background agent cap)" : ""} (you can read, search, sync, and perform only the permitted organize/draft actions; you cannot send email directly — save drafts with email_save_draft when allowed and tell the user to review and send them in Paseo Email).${actionsDetail}`
+        : `Current email permission: full (you can read, search, sync, and perform permitted organize, draft, and outbound send/reply/forward actions).${actionsDetail} Before sending external email, confirm recipients, sender address, subject, and body summary with the user unless they explicitly asked to send immediately with unambiguous details; when uncertain, save a draft first and send by draftId after approval.`;
 
   return [
     "Paseo Email tools (`email_*`) are available for handling the user's mail.",
@@ -880,8 +903,9 @@ export function buildTriggerEmailSystemPrompt(
   effectiveActions: readonly TriggerAction[],
   executionMode: TriggerExecutionMode,
 ): string {
+  const expanded = expandTriggerActions(effectiveActions);
   const actionList =
-    effectiveActions.length > 0 ? effectiveActions.join(", ") : "read-only (no write actions)";
+    expanded.length > 0 ? expanded.join(", ") : "read-only (no write actions)";
   const modeDesc =
     executionMode === "safe_triage"
       ? "You are running as an automated Paseo Email Trigger in Safe Triage mode (only allowed `email_*` tools are enabled; all non-email tools, local file attachments, and custom download directories are blocked)."
@@ -912,6 +936,9 @@ export class EmailAgentTools {
     this.config = {
       ...DEFAULT_EMAIL_AI_CONFIG,
       ...initialConfig,
+      ...(initialConfig?.aiAllowedActions !== undefined
+        ? { aiAllowedActions: [...initialConfig.aiAllowedActions] }
+        : {}),
       aiAllowedAccountIds: [...(initialConfig?.aiAllowedAccountIds ?? [])],
     };
     this.ready = options?.ready ? options.ready.catch(() => {}) : Promise.resolve();
@@ -934,9 +961,16 @@ export class EmailAgentTools {
   }
 
   configure(next: Partial<EmailAiConfig>): void {
+    const hasExplicitActions = Object.prototype.hasOwnProperty.call(next, "aiAllowedActions");
+    const nextAllowedActions = hasExplicitActions
+      ? next.aiAllowedActions !== undefined
+        ? [...next.aiAllowedActions]
+        : undefined
+      : this.config.aiAllowedActions;
     this.config = {
       aiToolsEnabled: next.aiToolsEnabled ?? this.config.aiToolsEnabled,
       aiPermissionMode: next.aiPermissionMode ?? this.config.aiPermissionMode,
+      ...(nextAllowedActions !== undefined ? { aiAllowedActions: nextAllowedActions } : {}),
       aiAllowBackgroundAgents: next.aiAllowBackgroundAgents ?? this.config.aiAllowBackgroundAgents,
       aiAllowedAccountIds:
         next.aiAllowedAccountIds !== undefined
@@ -948,6 +982,9 @@ export class EmailAgentTools {
   getConfig(): EmailAiConfig {
     return {
       ...this.config,
+      ...(this.config.aiAllowedActions !== undefined
+        ? { aiAllowedActions: [...this.config.aiAllowedActions] }
+        : {}),
       aiAllowedAccountIds: [...this.config.aiAllowedAccountIds],
     };
   }
@@ -980,9 +1017,10 @@ export class EmailAgentTools {
   private assertPermission(
     requiredMode: AiPermissionMode,
     context: AgentToolContext,
-    requiredTriggerActions?: readonly TriggerAction[],
+    requiredActions?: readonly TriggerAction[],
   ): {
     effectiveMode: AiPermissionMode;
+    effectiveActions: TriggerAction[];
     triggerMeta: EmailTriggerAgentMetadata | null;
   } {
     const triggerMeta = this.resolveTriggerContext(context.agent.id, context.agent.metadata);
@@ -993,35 +1031,45 @@ export class EmailAgentTools {
       const { effectiveActions } = resolveEffectiveTriggerActions(
         triggerMeta.allowedActions,
         this.config.aiPermissionMode,
+        this.config.aiAllowedActions,
       );
-      if (requiredTriggerActions && requiredTriggerActions.length > 0) {
-        for (const action of requiredTriggerActions) {
+      if (requiredActions && requiredActions.length > 0) {
+        for (const action of expandTriggerActions(requiredActions)) {
           if (!effectiveActions.includes(action)) {
-            throw new Error(
-              `Trigger rule does not allow "${action}" (or global AI permission mode "${this.config.aiPermissionMode}" restricts it).`,
-            );
+            throw new Error(`Trigger rule does not allow "${action}".`);
           }
         }
       }
       return {
-        effectiveMode: this.config.aiPermissionMode,
+        effectiveMode: deriveAiPermissionModeFromActions(effectiveActions),
+        effectiveActions,
         triggerMeta,
       };
     }
 
-    const effective = resolveEffectiveAiMode(this.config, context.agent.background);
-    if (!effective) {
+    const effectiveActions = resolveEffectiveAiActions(this.config, context.agent.background);
+    if (effectiveActions === null) {
       if (!this.config.aiToolsEnabled) {
         throw new Error("Email AI tools are disabled in Email settings.");
       }
       throw new Error("Email AI tools are disabled for background agents in Email settings.");
     }
+    const effective = deriveAiPermissionModeFromActions(effectiveActions);
     if (MODE_RANK[effective] < MODE_RANK[requiredMode]) {
       throw new Error(
         `Action requires "${requiredMode}" email permission, but current effective permission is "${effective}".`,
       );
     }
-    return { effectiveMode: effective, triggerMeta: null };
+    if (requiredActions && requiredActions.length > 0) {
+      for (const action of expandTriggerActions(requiredActions)) {
+        if (!effectiveActions.includes(action)) {
+          throw new Error(
+            `Current email permissions do not allow "${action}".`,
+          );
+        }
+      }
+    }
+    return { effectiveMode: effective, effectiveActions, triggerMeta: null };
   }
 
   private isSafeTriageTrigger(triggerMeta: EmailTriggerAgentMetadata | null): boolean {
@@ -1192,7 +1240,8 @@ export class EmailAgentTools {
     return allTools.filter((tool) => allowedToolNames.has(tool.name));
   }
 
-  buildToolsForMode(mode: AiPermissionMode): AgentToolDefinition[] {
+  buildToolsForActions(actions: readonly TriggerAction[]): AgentToolDefinition[] {
+    const actionSet = new Set(expandTriggerActions(actions));
     const tools: AgentToolDefinition[] = [
       this.createListAccountsTool(),
       this.createSyncTool(),
@@ -1201,15 +1250,27 @@ export class EmailAgentTools {
       this.createDownloadAttachmentTool(),
     ];
 
-    if (MODE_RANK[mode] >= MODE_RANK.draft_only) {
-      tools.push(this.createUpdateMessagesTool(), this.createSaveDraftTool());
+    if (actionSet.has("move") || actionSet.has("mark_read") || actionSet.has("star")) {
+      tools.push(this.createUpdateMessagesTool());
     }
-
-    if (MODE_RANK[mode] >= MODE_RANK.full) {
-      tools.push(this.createSendTool(), this.createReplyTool(), this.createForwardTool());
+    if (actionSet.has("save_draft")) {
+      tools.push(this.createSaveDraftTool());
+    }
+    if (actionSet.has("send")) {
+      tools.push(this.createSendTool());
+    }
+    if (actionSet.has("reply")) {
+      tools.push(this.createReplyTool());
+    }
+    if (actionSet.has("forward")) {
+      tools.push(this.createForwardTool());
     }
 
     return tools;
+  }
+
+  buildToolsForMode(mode: AiPermissionMode): AgentToolDefinition[] {
+    return this.buildToolsForActions(resolveGlobalAiAllowedActions(mode));
   }
 
   install(server: PluginServerContext, options?: { ready?: Promise<void> }): () => void {
@@ -1233,6 +1294,7 @@ export class EmailAgentTools {
         const { effectiveActions } = resolveEffectiveTriggerActions(
           triggerMeta.allowedActions,
           this.config.aiPermissionMode,
+          this.config.aiAllowedActions,
         );
         const allowedNames = new Set(resolveAllowedEmailToolNames(effectiveActions));
         const disabled = new Set(request.capabilities.disabledTools ?? []);
@@ -1256,12 +1318,19 @@ export class EmailAgentTools {
         };
       }
 
-      const effectiveMode = resolveEffectiveAiMode(this.config, request.background);
-      if (!effectiveMode) return;
+      const effectiveActions = resolveEffectiveAiActions(this.config, request.background);
+      if (effectiveActions === null) return;
+      const effectiveMode = deriveAiPermissionModeFromActions(effectiveActions);
+      const globalActions = resolveGlobalAiAllowedActions(
+        this.config.aiPermissionMode,
+        this.config.aiAllowedActions,
+      );
+      const backgroundCapped =
+        request.background && globalActions.some((action) => !effectiveActions.includes(action));
 
       const disabled = new Set(request.capabilities.disabledTools ?? []);
       const selectedTools = request.capabilities.tools
-        ? this.buildToolsForMode(effectiveMode).filter((tool) => !disabled.has(tool.name))
+        ? this.buildToolsForActions(effectiveActions).filter((tool) => !disabled.has(tool.name))
         : [];
 
       if (selectedTools.length === 0) {
@@ -1275,7 +1344,7 @@ export class EmailAgentTools {
           ? {
               appendSystemPrompt: [
                 ...(request.appendSystemPrompt ?? []),
-                buildEmailSystemPrompt(effectiveMode, request.background),
+                buildEmailSystemPrompt(effectiveMode, backgroundCapped, effectiveActions),
               ],
             }
           : {}),
@@ -1368,7 +1437,10 @@ export class EmailAgentTools {
       execute: async (_input, context) => {
         try {
           await this.ready;
-          const { effectiveMode, triggerMeta } = this.assertPermission("read_only", context);
+          const { effectiveMode, effectiveActions, triggerMeta } = this.assertPermission(
+            "read_only",
+            context,
+          );
           const state = await this.service.getState();
           const allowed = this.getAllowedAccountIds(triggerMeta);
           const filtered = allowed
@@ -1403,6 +1475,7 @@ export class EmailAgentTools {
             text: `Effective AI email permission: ${effectiveMode}${context.agent.background ? " (background)" : ""}\n${lines.join("\n")}`,
             structuredContent: {
               effectivePermissionMode: effectiveMode,
+              effectiveAllowedActions: effectiveActions,
               isBackground: context.agent.background,
               accounts,
             },
@@ -1815,15 +1888,14 @@ export class EmailAgentTools {
           ) {
             return toolError("Specify at least one change: read, starred, or folder.");
           }
-          const requiredTriggerActions: TriggerAction[] = [];
-          if (input.folder !== undefined) requiredTriggerActions.push("move");
-          if (input.read !== undefined || input.starred !== undefined) {
-            requiredTriggerActions.push("flag");
-          }
+          const requiredActions: TriggerAction[] = [];
+          if (input.folder !== undefined) requiredActions.push("move");
+          if (input.read !== undefined) requiredActions.push("mark_read");
+          if (input.starred !== undefined) requiredActions.push("star");
           const { triggerMeta } = this.assertPermission(
             "draft_only",
             context,
-            requiredTriggerActions,
+            requiredActions,
           );
 
           // Pre-check all accounts before mutating anything

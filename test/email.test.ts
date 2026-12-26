@@ -9883,13 +9883,24 @@ test("EmailSettings preserves v1 backward compatibility with AI skill defaults a
   const parsedCustom = EmailSettings.schema.parse({
     aiToolsEnabled: false,
     aiPermissionMode: "full",
+    aiAllowedActions: ["move", "mark_read", "star", "save_draft", "send", "reply", "forward"],
     aiAllowBackgroundAgents: true,
     aiAllowedAccountIds: ["acc_1", "work-2"],
   });
   assert.equal(parsedCustom.aiToolsEnabled, false);
   assert.equal(parsedCustom.aiPermissionMode, "full");
+  assert.deepEqual(parsedCustom.aiAllowedActions, [
+    "move",
+    "mark_read",
+    "star",
+    "save_draft",
+    "send",
+    "reply",
+    "forward",
+  ]);
   assert.equal(parsedCustom.aiAllowBackgroundAgents, true);
   assert.deepEqual(parsedCustom.aiAllowedAccountIds, ["acc_1", "work-2"]);
+  assert.equal(parsedLegacy.aiAllowedActions, undefined);
 
   assert.throws(() =>
     EmailSettings.schema.parse({
@@ -13626,6 +13637,142 @@ test("EmailStorage.searchMessages and EmailService.findMessageOwnerAccount/compo
       () => service.composeForward({ messageId: "msg-acc-1", to: ["x@example.com"], allowedAccountIds: [] }),
       /Message not found|Access denied/i,
     );
+  } finally {
+    service.dispose();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("EmailAgentTools enforces granular global aiAllowedActions for normal agents (mark_read, star, move, save_draft, outbound)", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "paseo-email-ai-granular-"));
+  const service = new EmailService({
+    dataDir,
+    imapOps: { updateImapFlags: async () => {}, moveImapMessage: async () => null },
+  });
+  try {
+    const acc = await service.saveAccount({
+      id: "work",
+      name: "Work",
+      email: "me@work.example",
+      password: "secret",
+      receiveProtocol: "pop3",
+      receiveHost: "127.0.0.1",
+      receivePort: 995,
+      receiveSecurity: "none",
+      smtpHost: "127.0.0.1",
+      smtpPort: 2525,
+      smtpSecurity: "none",
+      skipVerify: true,
+    });
+
+    await service.storage.mutateAccountIndex(acc.id, (idx) => {
+      idx.messages.push({
+        id: "m-gran-1",
+        accountId: acc.id,
+        folder: "inbox",
+        subject: "Granular Check",
+        from: { address: "alice@example.com" },
+        to: [{ address: "me@work.example" }],
+        date: "2026-12-26T00:00:00.000Z",
+        snippet: "Hello",
+        read: false,
+        starred: false,
+        hasAttachments: false,
+        attachmentCount: 0,
+      });
+    });
+
+    const agentTools = new EmailAgentTools(service, {
+      aiToolsEnabled: true,
+      aiPermissionMode: "draft_only",
+      aiAllowedActions: ["mark_read"],
+      aiAllowBackgroundAgents: true,
+      aiAllowedAccountIds: [],
+    });
+
+    const capture = createHookCaptureServer();
+    const uninstall = agentTools.install(capture.server);
+
+    // 1. With aiAllowedActions: ["mark_read"], open hook exposes email_update_messages but NOT email_save_draft / email_send
+    const openMarkRead = await capture.invokeOpenBefore(makeMockSessionOpenRequest());
+    assert.ok(openMarkRead);
+    const names = openMarkRead.tools.map((t) => t.name);
+    assert.ok(names.includes("email_update_messages"));
+    assert.ok(!names.includes("email_save_draft"));
+    assert.ok(!names.includes("email_send"));
+
+    const allTools = new Map(agentTools.buildToolsForMode("full").map((t) => [t.name, t]));
+    const updateTool = allTools.get("email_update_messages")!;
+    const draftTool = allTools.get("email_save_draft")!;
+
+    // mark_read succeeds
+    const readOk = await execAgentTool(
+      updateTool,
+      { items: [{ accountId: acc.id, messageId: "m-gran-1" }], read: true },
+      makeMockToolContext(),
+    );
+    assert.notEqual(readOk.isError, true);
+
+    // star is denied
+    const starDenied = await execAgentTool(
+      updateTool,
+      { items: [{ accountId: acc.id, messageId: "m-gran-1" }], starred: true },
+      makeMockToolContext(),
+    );
+    assert.equal(starDenied.isError, true);
+    assert.match(starDenied.text ?? "", /do not allow "star"/i);
+
+    // move is denied
+    const moveDenied = await execAgentTool(
+      updateTool,
+      { items: [{ accountId: acc.id, messageId: "m-gran-1" }], folder: "archive" },
+      makeMockToolContext(),
+    );
+    assert.equal(moveDenied.isError, true);
+    assert.match(moveDenied.text ?? "", /do not allow "move"/i);
+
+    // save_draft is denied
+    const draftDenied = await execAgentTool(
+      draftTool,
+      { accountId: acc.id, to: ["alice@example.com"], subject: "Test", text: "Hi" },
+      makeMockToolContext(),
+    );
+    assert.equal(draftDenied.isError, true);
+    assert.match(draftDenied.text ?? "", /do not allow "save_draft"/i);
+
+    // 2. Empty aiAllowedActions: [] -> read-only mode even if aiPermissionMode is "full"
+    agentTools.configure({ aiPermissionMode: "full", aiAllowedActions: [] });
+    const openReadOnly = await capture.invokeOpenBefore(makeMockSessionOpenRequest());
+    assert.ok(openReadOnly);
+    assert.equal(openReadOnly.tools.length, 5);
+    assert.ok(!openReadOnly.tools.some((t) => t.name === "email_update_messages"));
+
+    // 3. Legacy "flag" in aiAllowedActions grants both mark_read and star
+    agentTools.configure({ aiPermissionMode: "draft_only", aiAllowedActions: ["flag"] });
+    const bothFlagsOk = await execAgentTool(
+      updateTool,
+      { items: [{ accountId: acc.id, messageId: "m-gran-1" }], read: false, starred: true },
+      makeMockToolContext(),
+    );
+    assert.notEqual(bothFlagsOk.isError, true);
+
+    // 4. Background non-trigger agent strips outbound actions while preserving allowed organize/draft actions
+    agentTools.configure({
+      aiPermissionMode: "full",
+      aiAllowedActions: ["star", "send", "reply", "forward"],
+      aiAllowBackgroundAgents: true,
+    });
+    const bgOpen = await capture.invokeOpenBefore(makeMockSessionOpenRequest({ background: true }));
+    assert.ok(bgOpen);
+    const bgNames = bgOpen.tools.map((t) => t.name);
+    assert.ok(bgNames.includes("email_update_messages"));
+    assert.ok(!bgNames.includes("email_save_draft"));
+    assert.ok(!bgNames.includes("email_send"));
+    assert.ok(!bgNames.includes("email_reply"));
+    assert.ok(!bgNames.includes("email_forward"));
+    assert.ok(bgOpen.appendSystemPrompt![0].includes("background agent cap"));
+
+    uninstall();
   } finally {
     service.dispose();
     await rm(dataDir, { recursive: true, force: true });

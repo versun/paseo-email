@@ -183,6 +183,8 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     settings.status === "ready" ? Boolean(settings.values.aiToolsEnabled) : true;
   const aiPermissionMode =
     settings.status === "ready" ? settings.values.aiPermissionMode : "draft_only";
+  const aiAllowedActions =
+    settings.status === "ready" ? settings.values.aiAllowedActions : undefined;
   const aiAllowedAccountIds =
     settings.status === "ready" ? settings.values.aiAllowedAccountIds : [];
   const syncIntervalMinutes =
@@ -4161,6 +4163,7 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
         accounts={accounts}
         aiToolsEnabled={aiToolsEnabled}
         aiPermissionMode={aiPermissionMode}
+        aiAllowedActions={aiAllowedActions}
         aiAllowedAccountIds={aiAllowedAccountIds}
         syncIntervalMinutes={syncIntervalMinutes}
         onEnableAutoSync={async () => {
