@@ -167,6 +167,8 @@ interface MockExistingAgentState {
   status?: string;
   pendingPermissions?: Array<{ id: string }>;
   metadata?: Record<string, unknown>;
+  workspaceId?: string | null;
+  cwd?: string | null;
 }
 
 interface MockPaseoRecorder {
@@ -182,6 +184,7 @@ interface MockPaseoRecorder {
     options?: PaseoAgentRunOptions;
   }>;
   archivedIds: string[];
+  archivedWorkspaceIds: string[];
   reloadedIds: string[];
   existingAgents: Map<string, MockExistingAgentState>;
   emitAgentUpdate: (agentId: string, update: PaseoAgentUpdate) => void;
@@ -201,6 +204,7 @@ function createMockPaseo(options?: {
   const createdAgents: MockPaseoRecorder["createdAgents"] = [];
   const sentRuns: MockPaseoRecorder["sentRuns"] = [];
   const archivedIds: string[] = [];
+  const archivedWorkspaceIds: string[] = [];
   const reloadedIds: string[] = [];
   const existingAgents = new Map<string, MockExistingAgentState>();
   const metadataById = new Map<string, Record<string, unknown> | undefined>();
@@ -223,6 +227,15 @@ function createMockPaseo(options?: {
   ): PaseoAgentHandle => {
     return {
       id: agentId,
+      get workspaceId() {
+        return existingAgents.get(agentId)?.workspaceId ?? createTurn?.workspaceId ?? null;
+      },
+      get cwd() {
+        return existingAgents.get(agentId)?.cwd ?? null;
+      },
+      get archivedAt() {
+        return existingAgents.get(agentId)?.archivedAt ?? null;
+      },
       current: () => {
         const entry = existingAgents.get(agentId);
         if (!entry || (entry.status === undefined && entry.pendingPermissions === undefined)) {
@@ -231,6 +244,8 @@ function createMockPaseo(options?: {
         return {
           id: agentId,
           archivedAt: entry.archivedAt,
+          workspaceId: entry.workspaceId ?? createTurn?.workspaceId ?? null,
+          cwd: entry.cwd ?? null,
           status: entry.status ?? "idle",
           pendingPermissions: entry.pendingPermissions ?? [],
           metadata: entry.metadata ?? metadataById.get(agentId) ?? {},
@@ -243,6 +258,8 @@ function createMockPaseo(options?: {
           agent: {
             id: agentId,
             archivedAt: entry.archivedAt,
+            workspaceId: entry.workspaceId ?? createTurn?.workspaceId ?? null,
+            cwd: entry.cwd ?? null,
             status: entry.status ?? "idle",
             pendingPermissions: entry.pendingPermissions ?? [],
             metadata: entry.metadata ?? metadataById.get(agentId) ?? {},
@@ -314,11 +331,17 @@ function createMockPaseo(options?: {
       create: async (createOpts: PaseoAgentCreateOptions) => {
         seq += 1;
         const agentId = `agent-${seq}`;
-        existingAgents.set(agentId, { archivedAt: null });
+        const tempWorkspaceId = `tmp-ws-${seq}`;
+        existingAgents.set(agentId, {
+          archivedAt: null,
+          workspaceId: tempWorkspaceId,
+          cwd: createOpts.cwd,
+        });
         metadataById.set(agentId, createOpts.metadata as Record<string, unknown> | undefined);
-        createdAgents.push({ agentId, options: createOpts });
+        createdAgents.push({ agentId, workspaceId: tempWorkspaceId, options: createOpts });
         return makeHandle(agentId, {
           prompt: createOpts.prompt ?? "",
+          workspaceId: tempWorkspaceId,
           createOptions: createOpts,
         });
       },
@@ -328,15 +351,38 @@ function createMockPaseo(options?: {
       },
     },
     workspaces: {
+      archive: async (workspace: string | { id: string }) => {
+        const workspaceId = typeof workspace === "string" ? workspace : workspace.id;
+        archivedWorkspaceIds.push(workspaceId);
+        return {
+          requestId: `req-arch-${workspaceId}`,
+          workspaceId,
+          archivedAt: new Date().toISOString(),
+          error: null,
+        };
+      },
       ref: (workspace: string | { id: string }) => {
         const workspaceId = typeof workspace === "string" ? workspace : workspace.id;
         return {
           id: workspaceId,
+          archive: async () => {
+            archivedWorkspaceIds.push(workspaceId);
+            return {
+              requestId: `req-arch-${workspaceId}`,
+              workspaceId,
+              archivedAt: new Date().toISOString(),
+              error: null,
+            };
+          },
           agents: {
             create: async (createOpts: PaseoWorkspaceAgentCreateOptions) => {
               seq += 1;
               const agentId = `ws-agent-${seq}`;
-              existingAgents.set(agentId, { archivedAt: null });
+              existingAgents.set(agentId, {
+                archivedAt: null,
+                workspaceId,
+                cwd: `/user-workspaces/${workspaceId}`,
+              });
               metadataById.set(agentId, createOpts.metadata as Record<string, unknown> | undefined);
               createdAgents.push({ agentId, workspaceId, options: createOpts });
               return makeHandle(agentId, {
@@ -364,6 +410,7 @@ function createMockPaseo(options?: {
     createdAgents,
     sentRuns,
     archivedIds,
+    archivedWorkspaceIds,
     reloadedIds,
     existingAgents,
     emitAgentUpdate,
@@ -4897,6 +4944,303 @@ test("EmailTriggerEngine matches body and subject_or_body keywords against full 
       assert.equal(st.runs.length, 1);
       assert.equal(st.runs[0]?.messageId, keepMsg.id);
       assert.equal(st.runs[0]?.status, "completed");
+    } finally {
+      engine.dispose();
+    }
+  } finally {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("EmailTriggerEngine autoArchive archives temporary workspaces for safe_triage without touching user workspaces", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-autoarchive-"));
+  const service = new EmailService({ dataDir: dir });
+  try {
+    const { accountId, message } = await seedAccountAndMessage(service, {
+      message: { id: "imap:INBOX:auto-arch-1", subject: "Weekly promo" },
+    });
+
+    let turnMode: "idle" | "error" | "throw" | "timeout" | "permission" = "idle";
+    const mock = createMockPaseo({
+      onAgentTurn: async ({ agentId, createOptions }) => {
+        if (turnMode === "throw") {
+          throw new Error("Simulated waitForFinish disconnect");
+        }
+        if (turnMode === "error") {
+          return { status: "error", final: null, error: "Provider error", lastMessage: null };
+        }
+        if (turnMode === "timeout") {
+          return { status: "timeout", final: null, error: null, lastMessage: null };
+        }
+        if (turnMode === "permission") {
+          const entry = mock.existingAgents.get(agentId);
+          if (entry) {
+            entry.status = "running";
+            entry.pendingPermissions = [{ id: "perm-auto-1" }];
+          }
+          return { status: "permission", final: null, error: null, lastMessage: null };
+        }
+        // Simulate real Paseo daemon behavior: autoArchive archives agent but NOT its implicit workspace.
+        if (createOptions?.autoArchive) {
+          const entry = mock.existingAgents.get(agentId);
+          if (entry) entry.archivedAt = new Date().toISOString();
+        }
+        return { status: "idle", final: null, error: null, lastMessage: "Classified." };
+      },
+    });
+
+    const engine = new EmailTriggerEngine({
+      service,
+      getAiConfig: () => ({
+        aiToolsEnabled: true,
+        aiPermissionMode: "draft_only",
+        aiAllowBackgroundAgents: false,
+        aiAllowedAccountIds: [],
+      }),
+      serverPaseo: mock.paseo,
+    });
+
+    try {
+      await engine.start();
+      // 1. safe_triage + fresh + autoArchive: true -> completed archives temporary workspace
+      const safeRule = await engine.saveRule({
+        name: "Safe Triage Auto Archive",
+        enabled: true,
+        event: "on_flag_change",
+        includeRemoteSync: false,
+        filter: { accountIds: [accountId] },
+        prompt: "Triage",
+        executionMode: "safe_triage",
+        allowedActions: ["flag"],
+        sessionMode: "fresh",
+        autoArchive: true,
+        providerModel: "claude/claude-haiku-4-5",
+        stopOnMatch: false,
+        allowCascade: false,
+        notifyPolicy: "silent",
+        timeoutSeconds: 180,
+      });
+
+      await service.updateMessage({ accountId, id: message.id, starred: true });
+      await engine.waitForIdle();
+      const firstWsId = mock.createdAgents[0]?.workspaceId;
+      assert.ok(firstWsId, "safe_triage create should create an implicit temp workspace");
+      assert.ok(
+        mock.archivedWorkspaceIds.includes(firstWsId),
+        "safe_triage fresh autoArchive must archive the implicit temporary workspace after completion",
+      );
+      assert.equal(
+        mock.archivedIds.includes(mock.createdAgents[0].agentId),
+        false,
+        "should skip redundant agent.archive() when Paseo autoArchive already set archivedAt",
+      );
+
+      // 2. safe_triage + fresh + autoArchive: true -> error, throw, timeout all archive agent + temp workspace
+      turnMode = "error";
+      await service.updateMessage({ accountId, id: message.id, starred: false });
+      await engine.waitForIdle();
+      const errAgent = mock.createdAgents[1];
+      assert.ok(mock.archivedIds.includes(errAgent.agentId), "error turn must archive agent");
+      assert.ok(
+        mock.archivedWorkspaceIds.includes(errAgent.workspaceId!),
+        "error turn must archive temp workspace",
+      );
+
+      turnMode = "throw";
+      await service.updateMessage({ accountId, id: message.id, starred: true });
+      await engine.waitForIdle();
+      const throwAgent = mock.createdAgents[2];
+      assert.ok(mock.archivedIds.includes(throwAgent.agentId), "thrown turn must archive agent");
+      assert.ok(
+        mock.archivedWorkspaceIds.includes(throwAgent.workspaceId!),
+        "thrown turn must archive temp workspace",
+      );
+
+      turnMode = "timeout";
+      await service.updateMessage({ accountId, id: message.id, starred: false });
+      await engine.waitForIdle();
+      const timeoutAgent = mock.createdAgents[3];
+      assert.ok(mock.reloadedIds.includes(timeoutAgent.agentId));
+      assert.ok(mock.archivedIds.includes(timeoutAgent.agentId));
+      assert.ok(
+        mock.archivedWorkspaceIds.includes(timeoutAgent.workspaceId!),
+        "timeout turn must archive temp workspace",
+      );
+
+      // 3. safe_triage + fresh + autoArchive: true -> awaiting_permission holds workspace until resolved
+      turnMode = "permission";
+      await service.updateMessage({ accountId, id: message.id, starred: true });
+      await engine.waitForIdle();
+      const permAgent = mock.createdAgents[4];
+      assert.equal(
+        mock.archivedWorkspaceIds.includes(permAgent.workspaceId!),
+        false,
+        "awaiting_permission must NOT archive temp workspace prematurely",
+      );
+      // Simulate daemon auto-archiving the agent after user approves permission and turn finishes
+      mock.emitAgentUpdate(permAgent.agentId, {
+        kind: "upsert",
+        agent: {
+          id: permAgent.agentId,
+          workspaceId: permAgent.workspaceId,
+          status: "closed",
+          pendingPermissions: [],
+          archivedAt: new Date().toISOString(),
+        },
+      } as unknown as PaseoAgentUpdate);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(
+        mock.archivedWorkspaceIds.includes(permAgent.workspaceId!),
+        "temp workspace must be archived once awaiting_permission agent finishes and is archived",
+      );
+
+      // 4. safe_triage + fresh + autoArchive: false -> keeps both agent and temp workspace
+      turnMode = "idle";
+      await engine.saveRule({ ...safeRule, autoArchive: false });
+      await service.updateMessage({ accountId, id: message.id, starred: false });
+      await engine.waitForIdle();
+      const keptAgent = mock.createdAgents[5];
+      assert.equal(mock.archivedIds.includes(keptAgent.agentId), false);
+      assert.equal(mock.archivedWorkspaceIds.includes(keptAgent.workspaceId!), false);
+
+      // 5. full_agent (user workspace) + fresh + autoArchive: true -> NEVER archives user workspace
+      await engine.saveRule({ ...safeRule, enabled: false });
+      await engine.saveRule({
+        name: "Full Agent User Workspace",
+        enabled: true,
+        event: "on_flag_change",
+        includeRemoteSync: false,
+        filter: { accountIds: [accountId] },
+        prompt: "Inspect repo",
+        executionMode: "full_agent",
+        workspaceId: "ws-user-project",
+        allowedActions: ["flag"],
+        sessionMode: "fresh",
+        autoArchive: true,
+        providerModel: "claude/claude-haiku-4-5",
+        stopOnMatch: false,
+        allowCascade: false,
+        notifyPolicy: "silent",
+        timeoutSeconds: 180,
+      });
+
+      turnMode = "error";
+      await service.updateMessage({ accountId, id: message.id, starred: true });
+      await engine.waitForIdle();
+      const fullAgent = mock.createdAgents[6];
+      assert.equal(fullAgent.workspaceId, "ws-user-project");
+      assert.ok(mock.archivedIds.includes(fullAgent.agentId), "full_agent should archive its agent");
+      assert.equal(
+        mock.archivedWorkspaceIds.includes("ws-user-project"),
+        false,
+        "full_agent must NEVER archive the user-owned workspace",
+      );
+    } finally {
+      engine.dispose();
+    }
+  } finally {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("EmailTriggerEngine reuse_own cleanup archives plugin-owned temp workspaces but never user workspaces", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-reuse-ws-"));
+  const service = new EmailService({ dataDir: dir });
+  try {
+    const { accountId, message } = await seedAccountAndMessage(service, {
+      message: { id: "imap:INBOX:reuse-ws-1", subject: "Reuse workspace test" },
+    });
+
+    const mock = createMockPaseo();
+    const engine = new EmailTriggerEngine({
+      service,
+      getAiConfig: () => ({
+        aiToolsEnabled: true,
+        aiPermissionMode: "draft_only",
+        aiAllowBackgroundAgents: false,
+        aiAllowedAccountIds: [],
+      }),
+      serverPaseo: mock.paseo,
+    });
+
+    try {
+      await engine.start();
+      // 1. safe_triage reuse_own -> resetRuleSession & deleteRule archive temp workspace
+      const safeReuse = await engine.saveRule({
+        name: "Safe Reuse",
+        enabled: true,
+        event: "on_flag_change",
+        includeRemoteSync: false,
+        filter: { accountIds: [accountId] },
+        prompt: "Triage",
+        executionMode: "safe_triage",
+        allowedActions: ["flag"],
+        sessionMode: "reuse_own",
+        autoArchive: false,
+        providerModel: "claude/claude-haiku-4-5",
+        stopOnMatch: false,
+        allowCascade: false,
+        notifyPolicy: "silent",
+        timeoutSeconds: 180,
+      });
+
+      await service.updateMessage({ accountId, id: message.id, starred: true });
+      await engine.waitForIdle();
+      const firstSafe = mock.createdAgents[0];
+      assert.ok(firstSafe.workspaceId);
+
+      await engine.resetRuleSession(safeReuse.id);
+      assert.ok(mock.archivedIds.includes(firstSafe.agentId));
+      assert.ok(
+        mock.archivedWorkspaceIds.includes(firstSafe.workspaceId),
+        "resetRuleSession must archive safe_triage temp workspace",
+      );
+
+      // Re-create reused session, then deleteRule -> archives temp workspace
+      await service.updateMessage({ accountId, id: message.id, starred: false });
+      await engine.waitForIdle();
+      const secondSafe = mock.createdAgents[1];
+      await engine.deleteRule(safeReuse.id);
+      assert.ok(mock.archivedIds.includes(secondSafe.agentId));
+      assert.ok(
+        mock.archivedWorkspaceIds.includes(secondSafe.workspaceId!),
+        "deleteRule must archive safe_triage temp workspace",
+      );
+
+      // 2. full_agent reuse_own -> resetRuleSession NEVER archives user workspace
+      const fullReuse = await engine.saveRule({
+        name: "Full Reuse",
+        enabled: true,
+        event: "on_flag_change",
+        includeRemoteSync: false,
+        filter: { accountIds: [accountId] },
+        prompt: "Work in repo",
+        executionMode: "full_agent",
+        workspaceId: "ws-user-owned-reuse",
+        allowedActions: ["flag"],
+        sessionMode: "reuse_own",
+        autoArchive: false,
+        providerModel: "claude/claude-haiku-4-5",
+        stopOnMatch: false,
+        allowCascade: false,
+        notifyPolicy: "silent",
+        timeoutSeconds: 180,
+      });
+
+      await service.updateMessage({ accountId, id: message.id, starred: true });
+      await engine.waitForIdle();
+      const fullReuseAgent = mock.createdAgents[2];
+      assert.equal(fullReuseAgent.workspaceId, "ws-user-owned-reuse");
+
+      await engine.resetRuleSession(fullReuse.id);
+      assert.ok(mock.archivedIds.includes(fullReuseAgent.agentId));
+      assert.equal(
+        mock.archivedWorkspaceIds.includes("ws-user-owned-reuse"),
+        false,
+        "resetRuleSession must NEVER archive user workspace for full_agent reuse_own",
+      );
     } finally {
       engine.dispose();
     }

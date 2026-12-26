@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { resolve } from "node:path";
 import type { PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import type { PluginNotifications } from "@getpaseo/plugin/server";
 import {
@@ -173,6 +175,10 @@ interface PendingPermissionRun {
   agentId: string;
   sessionMode: TriggerSessionMode;
   startedMs: number;
+  autoArchive?: boolean;
+  ownsTemporaryWorkspace?: boolean;
+  ownedWorkspaceId?: string | null;
+  paseo?: PaseoApi;
   cleanupTimer: ReturnType<typeof setTimeout>;
   unsubscribe?: () => void;
 }
@@ -858,8 +864,22 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
     agentId: string;
     sessionMode: TriggerSessionMode;
     startedMs: number;
+    autoArchive?: boolean;
+    ownsTemporaryWorkspace?: boolean;
+    ownedWorkspaceId?: string | null;
+    paseo?: PaseoApi;
   }): void {
-    const { runId, ruleId, agentId, sessionMode, startedMs } = params;
+    const {
+      runId,
+      ruleId,
+      agentId,
+      sessionMode,
+      startedMs,
+      autoArchive,
+      ownsTemporaryWorkspace,
+      ownedWorkspaceId,
+      paseo,
+    } = params;
     const prev = this.pendingPermissionRunsByAgentId.get(agentId);
     if (prev && prev.runId !== runId) {
       this.releasePendingPermissionRun(prev.runId);
@@ -878,6 +898,10 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
       agentId,
       sessionMode,
       startedMs,
+      autoArchive,
+      ownsTemporaryWorkspace,
+      ownedWorkspaceId,
+      paseo,
       cleanupTimer,
     };
 
@@ -897,6 +921,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
         status?: string;
         pendingPermissions?: unknown;
         archivedAt?: string | null;
+        workspaceId?: string | null;
         lastError?: unknown;
       } | null | undefined,
     ): boolean => {
@@ -904,6 +929,16 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
         return false;
       }
       if (ag.archivedAt) {
+        if (entry.autoArchive && entry.ownsTemporaryWorkspace && entry.paseo) {
+          const archivePaseo = entry.paseo;
+          const fallbackWsId = entry.ownedWorkspaceId?.trim() || ag.workspaceId?.trim() || null;
+          const archivePromise = this.resolveOwnedWorkspaceId(handle, fallbackWsId)
+            .then((wsId) => this.archiveTemporaryWorkspace(archivePaseo, wsId))
+            .finally(() => {
+              this.pendingActionPersistPromises.delete(archivePromise);
+            });
+          this.pendingActionPersistPromises.add(archivePromise);
+        }
         this.releasePendingPermissionRun(runId);
         return true;
       }
@@ -924,6 +959,10 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
         const finalActionsSnapshot = this.liveActionsByRunId.get(runId)
           ? [...this.liveActionsByRunId.get(runId)!]
           : null;
+        const shouldAutoArchive = Boolean(entry.autoArchive && entry.paseo);
+        const archivePaseo = entry.paseo;
+        const ownsTempWorkspace = Boolean(entry.ownsTemporaryWorkspace);
+        const wsId = entry.ownedWorkspaceId?.trim() || ag.workspaceId?.trim() || null;
         const persistPromise = this.service.storage
           .mutateTriggerRuns((runs) => {
             const target = runs.find((r) => r.id === runId);
@@ -940,9 +979,17 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
             target.finishedAt = new Date(finishedMs).toISOString();
             target.durationMs = Math.max(0, finishedMs - entry.startedMs);
           })
-          .then(() => {
+          .then(async () => {
             if (!this.disposed) {
               this.service.emitTriggersUpdated();
+            }
+            if (shouldAutoArchive && archivePaseo) {
+              await this.archiveFreshTriggerSession({
+                paseo: archivePaseo,
+                handle,
+                ownsTemporaryWorkspace: ownsTempWorkspace,
+                ownedWorkspaceId: wsId,
+              });
             }
           })
           .catch((err) => {
@@ -1289,10 +1336,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
       }
       const paseo = this.resolvePaseoApi();
       if (paseo) {
-        await paseo.agents
-          .ref(orphanedReuseAgentId)
-          .archive()
-          .catch(() => {});
+        await this.archiveDiscardedReuseAgent(paseo, orphanedReuseAgentId);
       }
     }
 
@@ -1316,10 +1360,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
       }
       const paseo = this.resolvePaseoApi();
       if (paseo) {
-        await paseo.agents
-          .ref(orphanedReuseAgentId)
-          .archive()
-          .catch(() => {});
+        await this.archiveDiscardedReuseAgent(paseo, orphanedReuseAgentId);
       }
     }
     this.service.emitTriggersUpdated();
@@ -1373,10 +1414,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
 
     const paseo = this.resolvePaseoApi(explicitPaseo);
     if (oldAgentId && paseo) {
-      await paseo.agents
-        .ref(oldAgentId)
-        .archive()
-        .catch(() => {});
+      await this.archiveDiscardedReuseAgent(paseo, oldAgentId);
     }
 
     this.service.emitTriggersUpdated();
@@ -1878,6 +1916,9 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
     const runBody = async (): Promise<void> => {
       let agentId: string | undefined;
       let activeHandle: PaseoAgentHandle | undefined;
+      let activePaseo: PaseoApi | undefined;
+      let ownsTemporaryWorkspace = false;
+      let ownedWorkspaceId: string | null = null;
       let keepLiveContextAfterExit = false;
 
       const clearAgentActiveContext = (targetAgentId: string | undefined): void => {
@@ -1907,13 +1948,21 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
           if (typeof activeHandle.reload === "function") {
             await activeHandle.reload().catch(() => {});
           }
-          if (
-            rule.sessionMode === "fresh" &&
-            rule.autoArchive &&
-            typeof activeHandle.archive === "function"
-          ) {
-            await activeHandle.archive().catch(() => {});
-          }
+        }
+
+        if (
+          rule.sessionMode === "fresh" &&
+          rule.autoArchive &&
+          result.status !== "permission" &&
+          activeHandle &&
+          activePaseo
+        ) {
+          await this.archiveFreshTriggerSession({
+            paseo: activePaseo,
+            handle: activeHandle,
+            ownsTemporaryWorkspace,
+            ownedWorkspaceId,
+          });
         }
 
         const actions = [...(this.liveActionsByRunId.get(runId) ?? [])];
@@ -1959,6 +2008,10 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
             agentId,
             sessionMode: rule.sessionMode,
             startedMs,
+            autoArchive: rule.sessionMode === "fresh" && rule.autoArchive,
+            ownsTemporaryWorkspace,
+            ownedWorkspaceId,
+            paseo: activePaseo,
           });
           await this.upsertRunRecord(finalRecord);
           this.attachPendingPermissionObserver(runId, activeHandle);
@@ -1984,6 +2037,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
             "Paseo daemon API is not available yet for background triggers. Open Paseo or upgrade Paseo daemon.",
           );
         }
+        activePaseo = paseo;
 
         const { effectiveActions } = resolveEffectiveTriggerActions(
           rule.allowedActions,
@@ -2152,7 +2206,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
               if (!signatureMatches) {
                 // Global AI permission ceiling or toolset changed (e.g. read_only -> draft_only);
                 // archive stale reused session so the new session gets updated toolPolicy immediately.
-                await candidate.archive().catch(() => {});
+                await this.archiveDiscardedReuseAgent(paseo, existingReuseId, refreshed.agent);
                 return false;
               }
 
@@ -2212,6 +2266,9 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
           }
         } else {
           // fresh background session
+          const usesUserWorkspace =
+            effectiveExecutionMode === "full_agent" && Boolean(rule.workspaceId?.trim());
+          ownsTemporaryWorkspace = !usesUserWorkspace;
           const handle = await this.createTriggerAgent({
             paseo,
             rule,
@@ -2225,6 +2282,9 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
           });
           agentId = handle.id;
           activeHandle = handle;
+          ownedWorkspaceId = ownsTemporaryWorkspace
+            ? handle.workspaceId?.trim() || handle.current?.()?.workspaceId?.trim() || null
+            : null;
           record.agentId = agentId;
           this.activeRunContextByAgentId.set(agentId, triggerMeta);
           await this.upsertRunRecord(record);
@@ -2232,6 +2292,14 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
           await finalizeTurnResult(result, timeoutMs);
         }
       } catch (err) {
+        if (rule.sessionMode === "fresh" && rule.autoArchive && activeHandle && activePaseo) {
+          await this.archiveFreshTriggerSession({
+            paseo: activePaseo,
+            handle: activeHandle,
+            ownsTemporaryWorkspace,
+            ownedWorkspaceId,
+          });
+        }
         const actions = [...(this.liveActionsByRunId.get(runId) ?? [])];
         const finishedMs = Date.now();
         const finalRecord: TriggerRunRecord = {
@@ -2445,6 +2513,111 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
       providerModel: formatProviderSpec(effectiveProvider, resolvedModelId),
       thinkingOptionId: effectiveThinking,
     };
+  }
+
+  private async isOwnedTriggerCwd(cwd: string | null | undefined): Promise<boolean> {
+    const trimmed = cwd?.trim();
+    if (!trimmed) return false;
+    const triggerCwd = await this.service.storage.ensureTriggerCwd();
+    const resolvedCandidate = resolve(trimmed);
+    const resolvedTrigger = resolve(triggerCwd);
+    if (resolvedCandidate === resolvedTrigger) return true;
+    try {
+      const [realCandidate, realTrigger] = await Promise.all([
+        realpath(resolvedCandidate),
+        realpath(resolvedTrigger),
+      ]);
+      return realCandidate === realTrigger;
+    } catch {
+      return false;
+    }
+  }
+
+  private async archiveTemporaryWorkspace(
+    paseo: PaseoApi | null | undefined,
+    workspaceId: string | null | undefined,
+  ): Promise<void> {
+    const trimmed = workspaceId?.trim();
+    if (!trimmed || !paseo) return;
+    try {
+      if (typeof paseo.workspaces?.archive === "function") {
+        await paseo.workspaces.archive(trimmed);
+        return;
+      }
+      if (typeof paseo.workspaces?.ref === "function") {
+        const wsHandle = paseo.workspaces.ref(trimmed);
+        if (typeof wsHandle?.archive === "function") {
+          await wsHandle.archive();
+        }
+      }
+    } catch {
+      // Best-effort cleanup: agent archival already succeeded or user can archive manually.
+    }
+  }
+
+  private async resolveOwnedWorkspaceId(
+    handle: PaseoAgentHandle,
+    fallback?: string | null,
+  ): Promise<string | null> {
+    const direct =
+      fallback?.trim() ||
+      handle.workspaceId?.trim() ||
+      (typeof handle.current === "function" ? handle.current()?.workspaceId?.trim() : null) ||
+      null;
+    if (direct) return direct;
+    if (typeof handle.refresh === "function") {
+      const refreshed = await handle.refresh().catch(() => null);
+      return refreshed?.agent?.workspaceId?.trim() || null;
+    }
+    return null;
+  }
+
+  private async archiveFreshTriggerSession(params: {
+    paseo: PaseoApi;
+    handle: PaseoAgentHandle;
+    ownsTemporaryWorkspace: boolean;
+    ownedWorkspaceId?: string | null;
+  }): Promise<void> {
+    const { paseo, handle, ownsTemporaryWorkspace, ownedWorkspaceId } = params;
+    const wsId = ownsTemporaryWorkspace
+      ? await this.resolveOwnedWorkspaceId(handle, ownedWorkspaceId)
+      : null;
+
+    const alreadyArchived = Boolean(
+      handle.archivedAt ||
+        (typeof handle.current === "function" ? handle.current()?.archivedAt : null),
+    );
+    if (!alreadyArchived && typeof handle.archive === "function") {
+      await handle.archive().catch(() => {});
+    }
+
+    if (ownsTemporaryWorkspace && wsId) {
+      await this.archiveTemporaryWorkspace(paseo, wsId);
+    }
+  }
+
+  private async archiveDiscardedReuseAgent(
+    paseo: PaseoApi,
+    agentId: string,
+    knownAgent?: { workspaceId?: string | null; cwd?: string | null } | null,
+  ): Promise<void> {
+    const ref = paseo.agents.ref(agentId);
+    let snapshot: { workspaceId?: string | null; cwd?: string | null } | null =
+      knownAgent ?? (typeof ref.current === "function" ? ref.current() : null);
+    if ((!snapshot?.workspaceId || !snapshot?.cwd) && typeof ref.refresh === "function") {
+      const refreshed = await ref.refresh().catch(() => null);
+      snapshot = refreshed?.agent ?? snapshot;
+    }
+    const candidateWsId = snapshot?.workspaceId?.trim() || null;
+    const shouldArchiveWorkspace =
+      Boolean(candidateWsId) && (await this.isOwnedTriggerCwd(snapshot?.cwd));
+
+    if (typeof ref.archive === "function") {
+      await ref.archive().catch(() => {});
+    }
+    if (shouldArchiveWorkspace && candidateWsId) {
+      await this.archiveTemporaryWorkspace(paseo, candidateWsId);
+    }
   }
 
   private async createTriggerAgent(params: {
