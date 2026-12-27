@@ -21,6 +21,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
+import { resolveCleanLaunchProfile } from "../shared/clean-launch";
 import {
   clearTriggerRunsRpc,
   deleteTriggerRuleRpc,
@@ -443,6 +444,7 @@ function AutomationsWorkbench({
         allowedActions: rule.allowedActions,
         sessionMode: rule.sessionMode,
         autoArchive: rule.autoArchive,
+        cleanLaunch: rule.cleanLaunch,
         targetAgentId: rule.targetAgentId,
         providerModel:
           !enabled && rule.providerModel && !isValidProviderModel(rule.providerModel)
@@ -2048,6 +2050,7 @@ function AutomationRuleEditorView({
     initialRule?.sessionMode ?? "fresh",
   );
   const [autoArchive, setAutoArchive] = useState(initialRule?.autoArchive ?? true);
+  const [cleanLaunch, setCleanLaunch] = useState(initialRule?.cleanLaunch ?? true);
   const initialModel = parseRuleModelSelection(initialRule);
   const [targetAgentId, setTargetAgentId] = useState(initialRule?.targetAgentId ?? "");
   const [agentProvider, setAgentProvider] = useState(initialModel.provider);
@@ -2069,6 +2072,7 @@ function AutomationRuleEditorView({
       (initialRule.stopOnMatch ||
         initialRule.allowCascade ||
         (initialRule.sessionMode === "fresh" && !initialRule.autoArchive) ||
+        (initialRule.sessionMode !== "existing_agent" && initialRule.cleanLaunch === false) ||
         ((initialRule.event === "on_move" || initialRule.event === "on_flag_change") &&
           initialRule.includeRemoteSync)),
   );
@@ -2306,6 +2310,7 @@ function AutomationRuleEditorView({
       allowedActions,
       sessionMode,
       autoArchive,
+      cleanLaunch,
       ...(sessionMode === "existing_agent" ? { targetAgentId: targetAgentId.trim() } : {}),
       ...(combinedProviderModel ? { providerModel: combinedProviderModel } : {}),
       ...(normalizedModel.provider ? { agentProvider: normalizedModel.provider } : {}),
@@ -2363,6 +2368,7 @@ function AutomationRuleEditorView({
     (stopOnMatch ? 1 : 0) +
     (allowCascade ? 1 : 0) +
     (sessionMode === "fresh" && !autoArchive ? 1 : 0) +
+    (sessionMode !== "existing_agent" && !cleanLaunch ? 1 : 0) +
     ((event === "on_move" || event === "on_flag_change") && includeRemoteSync ? 1 : 0);
 
   const actionsDifferFromGlobal = useMemo(() => {
@@ -2483,6 +2489,22 @@ function AutomationRuleEditorView({
       : notifyPolicy === "silent"
         ? t("triggers.notifyHintSilent")
         : t("triggers.notifyHintError");
+
+  const effectiveCleanProvider =
+    agentProvider.trim() ||
+    normalizeAgentModelFields(globalDefaultProviderModel).provider ||
+    providerCatalog.primaryTarget?.provider ||
+    "";
+  const cleanLaunchProfile = resolveCleanLaunchProfile(effectiveCleanProvider);
+  const cleanLaunchHint = !cleanLaunch
+    ? t("triggers.cleanLaunchHintOff")
+    : cleanLaunchProfile?.level === "full"
+      ? t("triggers.cleanLaunchHintFull", { flags: cleanLaunchProfile.flagsSummary })
+      : cleanLaunchProfile
+        ? t("triggers.cleanLaunchHintPartial", { flags: cleanLaunchProfile.flagsSummary })
+        : effectiveCleanProvider
+          ? t("triggers.cleanLaunchHintGeneric")
+          : t("triggers.cleanLaunchHintAuto");
 
   const activeKeywordRowCount = keywordRows.filter(
     (row) => row.keywords.length > 0 || row.draft.trim().length > 0,
@@ -4078,6 +4100,15 @@ function AutomationRuleEditorView({
                       value={allowCascade}
                       onValueChange={setAllowCascade}
                     />
+
+                    {sessionMode !== "existing_agent" ? (
+                      <SettingsSwitch
+                        label={t("triggers.cleanLaunchLabel")}
+                        hint={cleanLaunchHint}
+                        value={cleanLaunch}
+                        onValueChange={setCleanLaunch}
+                      />
+                    ) : null}
 
                     {sessionMode === "fresh" ? (
                       <SettingsSwitch

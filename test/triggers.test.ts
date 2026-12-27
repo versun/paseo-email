@@ -61,6 +61,7 @@ import {
   TRIGGER_RULE_TEMPLATES,
 } from "../shared/settings";
 import {
+  buildSafeTriageToolPolicy,
   countActivePermissionChips,
   deriveAiPermissionModeFromActions,
   EMAIL_PERMISSION_CHIPS,
@@ -73,6 +74,7 @@ import {
   normalizeKeywordConditions,
   OUTBOUND_TRIGGER_ACTIONS,
   parseKeywordTokens,
+  PASEO_INTERNAL_MCP_SERVER_NAME,
   pruneTriggerRuns,
   renderTriggerUserPrompt,
   resolveAllowedEmailToolNames,
@@ -80,9 +82,11 @@ import {
   resolveGlobalAiAllowedActions,
   resolveTriggerKeywordConditions,
   ruleUsesBodyKeywordFilter,
+  SAFE_TRIAGE_TOOL_POLICY_VERSION,
   summarizeExceedingPermissionChips,
   summarizeTriggerKeywordFilters,
   togglePermissionChip,
+  type SafeTriageToolPolicy,
 } from "../shared/triggers";
 
 function makeMessage(overrides: Partial<MessageSummary> = {}): MessageSummary {
@@ -116,6 +120,7 @@ function makeRule(overrides: Partial<TriggerRule> = {}): TriggerRule {
     allowedActions: overrides.allowedActions ?? ["move", "flag", "save_draft"],
     sessionMode: overrides.sessionMode ?? "fresh",
     autoArchive: overrides.autoArchive ?? true,
+    cleanLaunch: overrides.cleanLaunch ?? true,
     reuseAgentId: overrides.reuseAgentId ?? null,
     stopOnMatch: overrides.stopOnMatch ?? false,
     allowCascade: overrides.allowCascade ?? false,
@@ -5536,4 +5541,226 @@ test("AutomationsModal uses session-limited warning and badge for existing_agent
     2,
     "Both collapsed and expanded warning banners should use triggers.existingAgentPermissionWarning for existing_agent",
   );
+});
+
+test("buildSafeTriageToolPolicy matches MCP, native, OpenCode, and Devin ACP requests while denying others", () => {
+  // Exact mirror of Paseo daemon's refersTo / answerFromToolPolicy evaluation logic.
+  function evaluateToolPolicy(
+    policy: SafeTriageToolPolicy,
+    request: { name: string; mcp?: { server: string; tool: string } },
+  ): "allow" | "deny" {
+    const allowed = policy.preapproved.some((ref) =>
+      ref.kind === "tool"
+        ? !request.mcp && request.name === ref.name
+        : request.mcp?.server === ref.server && request.mcp.tool === ref.tool,
+    );
+    return allowed ? "allow" : "deny";
+  }
+
+  const allowedTools = resolveAllowedEmailToolNames(["move", "flag"]);
+  const policy = buildSafeTriageToolPolicy(allowedTools);
+
+  assert.equal(policy.unmatched, "deny");
+  assert.ok(
+    policy.preapproved.some(
+      (ref) =>
+        ref.kind === "mcp" &&
+        ref.server === PASEO_INTERNAL_MCP_SERVER_NAME &&
+        ref.tool === "email_update_messages",
+    ),
+    "Should preapprove structured MCP ref for email_update_messages on server 'paseo'",
+  );
+
+  // 1. Standard MCP-aware providers (Claude, Codex, Pi, OpenCode, Antigravity, standard ACP)
+  assert.equal(
+    evaluateToolPolicy(policy, {
+      name: "mcp__paseo__email_update_messages",
+      mcp: { server: "paseo", tool: "email_update_messages" },
+    }),
+    "allow",
+  );
+  assert.equal(
+    evaluateToolPolicy(policy, {
+      name: "email_get_message",
+      mcp: { server: "paseo", tool: "email_get_message" },
+    }),
+    "allow",
+  );
+
+  // 2. Native tool name and OpenCode prefixed tool name without request.mcp
+  assert.equal(evaluateToolPolicy(policy, { name: "email_update_messages" }), "allow");
+  assert.equal(evaluateToolPolicy(policy, { name: "paseo_email_update_messages" }), "allow");
+
+  // 3. Devin CLI ACP fallback (title forwarded as request.name with mcp: undefined)
+  assert.equal(
+    evaluateToolPolicy(policy, { name: "Calling email_update_messages from paseo" }),
+    "allow",
+  );
+  assert.equal(
+    evaluateToolPolicy(policy, { name: "Calling email_get_message from paseo" }),
+    "allow",
+  );
+
+  // 4. Security boundaries: non-paseo MCP servers, shell tools, and unpermitted email actions stay denied
+  assert.equal(
+    evaluateToolPolicy(policy, {
+      name: "mcp__evil__email_update_messages",
+      mcp: { server: "evil", tool: "email_update_messages" },
+    }),
+    "deny",
+  );
+  assert.equal(
+    evaluateToolPolicy(policy, { name: "Calling email_update_messages from evil" }),
+    "deny",
+  );
+  assert.equal(
+    evaluateToolPolicy(policy, { name: "Calling hindsight_search_pages from hindsight" }),
+    "deny",
+  );
+  assert.equal(evaluateToolPolicy(policy, { name: "execute" }), "deny");
+
+  // Unpermitted email write tools must be denied in all shapes
+  assert.equal(
+    evaluateToolPolicy(policy, {
+      name: "mcp__paseo__email_send",
+      mcp: { server: "paseo", tool: "email_send" },
+    }),
+    "deny",
+  );
+  assert.equal(
+    evaluateToolPolicy(policy, { name: "Calling email_send from paseo" }),
+    "deny",
+  );
+  assert.equal(
+    evaluateToolPolicy(policy, {
+      name: "mcp__paseo__email_save_draft",
+      mcp: { server: "paseo", tool: "email_save_draft" },
+    }),
+    "deny",
+  );
+});
+
+test("Safe Triage trigger passes MCP + Devin ACP toolPolicy and invalidates legacy reuse_own sessions", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-trg-toolpolicy-"));
+  const service = new EmailService({
+    dataDir: dir,
+    imapOps: { updateImapFlags: async () => {} },
+  });
+
+  try {
+    const { accountId, message } = await seedAccountAndMessage(service, {
+      message: { id: "msg-policy", subject: "Promo Deal", snippet: "Buy now" },
+    });
+
+    const mock = createMockPaseo();
+    const engine = new EmailTriggerEngine({
+      service,
+      getAiConfig: () => ({
+        aiToolsEnabled: true,
+        aiPermissionMode: "read_only",
+        aiAllowBackgroundAgents: false,
+        aiAllowedAccountIds: [],
+      }),
+      serverPaseo: mock.paseo,
+    });
+    engine.start();
+
+    await engine.saveConfig({
+      defaultProviderModel: "claude/claude-haiku-4-5",
+      maxConcurrency: 2,
+      maxPerSyncBatch: 20,
+      defaultTimeoutSeconds: 120,
+    });
+
+    const rule = await engine.saveRule({
+      name: "Safe Triage Move Rule",
+      enabled: true,
+      event: "on_flag_change",
+      includeRemoteSync: false,
+      filter: { accountIds: [], flagChange: "starred" },
+      prompt: "Move promo to spam.",
+      executionMode: "safe_triage",
+      allowedActions: ["move"],
+      sessionMode: "reuse_own",
+      autoArchive: false,
+      stopOnMatch: false,
+      allowCascade: false,
+      notifyPolicy: "silent",
+      timeoutSeconds: 120,
+    });
+
+    // Simulate a pre-fix reused session persisted with a legacy signature (no toolPolicyVersion)
+    const legacyReuseAgentId = "legacy-reuse-agent";
+    mock.existingAgents.set(legacyReuseAgentId, {
+      archivedAt: null,
+      status: "idle",
+      cwd: join(dir, "trigger-cwd"),
+      pendingPermissions: [],
+    });
+    await service.storage.mutateTriggersStore((store) => {
+      const target = store.rules.find((r) => r.id === rule.id);
+      if (target) {
+        target.reuseAgentId = legacyReuseAgentId;
+        target.reuseSessionSignature = JSON.stringify({
+          mode: "safe_triage",
+          ws: "",
+          agentMode: "",
+          model: "claude/claude-haiku-4-5",
+          thinking: "",
+          cleanLaunch: true,
+          accounts: [],
+          cascade: false,
+          actions: ["move"],
+          tools: [...resolveAllowedEmailToolNames(["move"])].sort(),
+        });
+      }
+    });
+
+    await service.updateMessage({ accountId, id: message.id, starred: true });
+    await engine.waitForIdle();
+
+    // Legacy reused session must be archived and replaced with a new session using v2 toolPolicy
+    assert.ok(
+      mock.archivedIds.includes(legacyReuseAgentId),
+      "Pre-fix reuse_own session with legacy signature should be archived",
+    );
+    assert.equal(mock.createdAgents.length, 1);
+
+    const opts = mock.createdAgents[0].options as PaseoAgentCreateOptions;
+    const preapproved = opts.config.toolPolicy?.preapproved ?? [];
+    assert.equal(opts.config.toolPolicy?.unmatched, "deny");
+    assert.ok(
+      preapproved.some(
+        (ref) =>
+          ref.kind === "mcp" &&
+          ref.server === PASEO_INTERNAL_MCP_SERVER_NAME &&
+          ref.tool === "email_update_messages",
+      ),
+      "Created Safe Triage agent should preapprove structured MCP email_update_messages",
+    );
+    assert.ok(
+      preapproved.some(
+        (ref) => ref.kind === "tool" && ref.name === "Calling email_update_messages from paseo",
+      ),
+      "Created Safe Triage agent should preapprove Devin ACP title fallback for email_update_messages",
+    );
+    assert.ok(
+      !preapproved.some(
+        (ref) =>
+          (ref.kind === "mcp" && ref.tool === "email_send") ||
+          (ref.kind === "tool" && ref.name.includes("email_send")),
+      ),
+      "Disallowed email_send should not appear in toolPolicy",
+    );
+
+    const updatedRule = (await engine.getState()).rules.find((r) => r.id === rule.id);
+    assert.ok(updatedRule?.reuseSessionSignature);
+    const parsedSig = JSON.parse(updatedRule.reuseSessionSignature);
+    assert.equal(parsedSig.toolPolicyVersion, SAFE_TRIAGE_TOOL_POLICY_VERSION);
+
+    engine.dispose();
+  } finally {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

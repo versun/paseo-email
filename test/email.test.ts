@@ -1652,6 +1652,11 @@ test("EmailSettings schema enforces defaults and polling interval bounds", () =>
     aiPermissionMode: "draft_only",
     aiAllowBackgroundAgents: false,
     aiAllowedAccountIds: [],
+    translateTargetLang: "auto",
+    translateProvider: "",
+    translateModel: "",
+    translateThinking: "",
+    translateCustomPrompt: "",
   });
 
   const valid = EmailSettings.schema.parse({

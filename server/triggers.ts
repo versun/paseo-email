@@ -34,6 +34,7 @@ import {
   type ProviderModelOption,
 } from "../shared/provider-models";
 import {
+  buildSafeTriageToolPolicy,
   expandTriggerActions,
   matchesTriggerRule,
   normalizeKeywordConditions,
@@ -41,7 +42,9 @@ import {
   resolveAllowedEmailToolNames,
   resolveEffectiveTriggerActions,
   ruleUsesBodyKeywordFilter,
+  SAFE_TRIAGE_TOOL_POLICY_VERSION,
   TRIGGER_MAX_CASCADE_DEPTH,
+  type SafeTriageToolPolicy,
   type TriggerMatchEvent,
 } from "../shared/triggers";
 import {
@@ -73,7 +76,13 @@ const MAX_LOCAL_UI_TOUCH_ENTRIES = 2_000;
 function computeReuseSessionSignature(
   rule: Pick<
     TriggerRule,
-    "executionMode" | "workspaceId" | "agentModeId" | "thinkingOptionId" | "allowCascade" | "filter"
+    | "executionMode"
+    | "workspaceId"
+    | "agentModeId"
+    | "thinkingOptionId"
+    | "allowCascade"
+    | "cleanLaunch"
+    | "filter"
   >,
   effectiveActions: readonly TriggerAction[],
   providerModel: string,
@@ -88,6 +97,10 @@ function computeReuseSessionSignature(
     agentMode: rule.agentModeId ?? "",
     model: providerModel,
     thinking: effectiveThinkingOptionId,
+    cleanLaunch: rule.cleanLaunch !== false,
+    ...(rule.executionMode === "safe_triage"
+      ? { toolPolicyVersion: SAFE_TRIAGE_TOOL_POLICY_VERSION }
+      : {}),
     accounts: sortedAccounts,
     cascade: rule.allowCascade,
     actions: sortedActions,
@@ -1256,6 +1269,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
           existingModel.model === nextModel.model &&
           existingModel.thinkingOptionId === nextModel.thinkingOptionId &&
           existing.allowCascade === input.allowCascade &&
+          (existing.cleanLaunch !== false) === (input.cleanLaunch !== false) &&
           sameActions &&
           sameAccounts,
       );
@@ -1305,6 +1319,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
         allowedActions: [...new Set(input.allowedActions)],
         sessionMode: input.sessionMode,
         autoArchive: input.autoArchive,
+        cleanLaunch: input.cleanLaunch ?? true,
         reuseAgentId: preserveReuseId,
         reuseSessionSignature: preserveReuseSig,
         ...(input.sessionMode === "existing_agent" && input.targetAgentId?.trim()
@@ -2085,19 +2100,12 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
           allowedAccountIds: [...rule.filter.accountIds],
           allowCascade: rule.allowCascade,
           cascadeDepth,
+          cleanLaunch: rule.cleanLaunch !== false,
         };
 
         const toolPolicy =
           effectiveExecutionMode === "safe_triage"
-            ? {
-                preapproved: allowedToolNames.map((name) => ({
-                  kind: "tool" as const,
-                  name,
-                })),
-                unmatched: "deny" as const,
-                denyMessage:
-                  "This email trigger runs in Safe Triage mode; only allowed email_* tools are permitted.",
-              }
+            ? buildSafeTriageToolPolicy(allowedToolNames)
             : undefined;
 
         const agentTitle = `Email Trigger: ${rule.name}`.slice(0, 120);
@@ -2206,6 +2214,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
                   signatureMatches =
                     legacyMeta.executionMode === latestRule.executionMode &&
                     legacyMeta.allowCascade === latestRule.allowCascade &&
+                    (legacyMeta.cleanLaunch !== false) === (latestRule.cleanLaunch !== false) &&
                     legacyActions.length === currentActions.length &&
                     legacyActions.every((action, i) => action === currentActions[i]) &&
                     legacyTools.length === currentTools.length &&
@@ -2637,11 +2646,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
     rule: TriggerRule;
     providerModel: string;
     thinkingOptionId?: string;
-    toolPolicy?: {
-      preapproved: Array<{ kind: "tool"; name: string }>;
-      unmatched: "deny";
-      denyMessage: string;
-    };
+    toolPolicy?: SafeTriageToolPolicy;
     prompt: string;
     title: string;
     autoArchive: boolean;
@@ -2668,6 +2673,7 @@ export class EmailTriggerEngine implements ReceiveAutomationCoordinator {
         allowedAccountIds: triggerMeta.allowedAccountIds,
         allowCascade: triggerMeta.allowCascade,
         cascadeDepth: triggerMeta.cascadeDepth,
+        cleanLaunch: triggerMeta.cleanLaunch !== false,
       },
     };
     const labels = {

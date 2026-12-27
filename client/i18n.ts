@@ -333,6 +333,21 @@ const en = {
     aiAllowedAccountsLoadError: "Failed to load email accounts",
     aiAllowedAccountsStaleWarning:
       "Previously allowed accounts no longer exist. AI currently has no access to any account until you select an account or choose All Accounts.",
+    sectionTranslation: "Email Translation",
+    translateTargetLang: "Default Target Language",
+    translateTargetLangHint:
+      "Default language used when clicking Translate; you can still switch per message",
+    translateTargetLangAuto: "Auto (Follow UI: {{lang}})",
+    translateModel: "Translation Provider & Model",
+    translateModelHint:
+      "Defaults to Paseo's fast model; choose a specific provider, model, or thinking level to override",
+    translateCustomPrompt: "Additional Translation Instructions",
+    translateCustomPromptHint:
+      "Optional tone or terminology preferences (e.g., keep English technical terms). Security and output format rules are always preserved.",
+    translateCustomPromptPlaceholder:
+      "e.g., Keep technical terms and product names in English; use a natural, concise tone.",
+    translateCustomPromptSave: "Save Instructions",
+    translateCustomPromptClear: "Clear",
     resetLabel: "Restore Default Settings",
     resetHint: "Reset layout, polling interval, notifications, reading, and AI preferences to defaults",
     resetAction: "Reset",
@@ -609,6 +624,17 @@ const en = {
     sessionExisting: "Send to Existing Agent",
     autoArchiveLabel: "Auto-archive Background Session",
     autoArchiveHint: "Archive the temporary session automatically after each run finishes",
+    cleanLaunchLabel: "Clean CLI Launch (Skip Plugins)",
+    cleanLaunchHintFull:
+      "Fast clean launch via Paseo launchWrap ({{flags}}); Email tools stay available",
+    cleanLaunchHintPartial:
+      "Best-effort clean launch via Paseo launchWrap ({{flags}}); CLI plugins without a disable flag may still load",
+    cleanLaunchHintGeneric:
+      "Launches via Paseo launchWrap to skip CLI plugins where supported; passes through unchanged on other providers",
+    cleanLaunchHintAuto:
+      "Skips CLI extensions/plugins via Paseo launchWrap for faster runs (full on Pi; best-effort on Antigravity, Devin, Claude, and OMP)",
+    cleanLaunchHintOff:
+      "Load user/project CLI extensions and plugins normally (slower startup)",
     targetAgentLabel: "Target Existing Agent",
     targetAgentPlaceholder: "Select an existing agent session",
     targetAgentIdPlaceholder: "Or paste an agent ID",
@@ -682,10 +708,14 @@ const en = {
     modeLabel: "Mode",
     autoPrimaryWithTarget: "Auto (Paseo Primary: {{provider}} · {{model}})",
     autoPrimary: "Auto (follow Paseo Primary)",
+    autoFastWithTarget: "Auto (Paseo Fast: {{provider}} · {{model}})",
+    autoFast: "Auto (Paseo Fast Model)",
     followGlobal: "Follow global default ({{summary}})",
     unavailable: "{{name}} (unavailable)",
     followPrimaryModelWithName: "Follow Paseo Primary ({{model}})",
     followPrimaryModel: "Follow Paseo Primary",
+    followFastModelWithName: "Follow Paseo Fast ({{model}})",
+    followFastModel: "Follow Paseo Fast",
     followProviderDefaultWithName: "Follow Provider default ({{model}})",
     followProviderDefault: "Follow Provider default",
     followDefaultWithName: "Follow default ({{model}})",
@@ -693,6 +723,7 @@ const en = {
     modelDefaultSuffix: "{{label}} · Default",
     followModelDefaultThinking: "Follow model default ({{thinking}})",
     followModelDefault: "Follow model default",
+    autoFastThinking: "Auto (Fastest for translation)",
     followProviderDefaultModeWithName: "Follow Provider default ({{mode}})",
     followProviderDefaultMode: "Follow Provider default",
     followProviderDefaultModeNone: "Follow Provider default (no modes)",
@@ -1035,6 +1066,19 @@ const zhCN: EmailMessages = {
     aiAllowedAccountsLoadError: "加载邮箱账号失败",
     aiAllowedAccountsStaleWarning:
       "先前允许的账号已不存在。在您重新选择账号或切换为“全部账号”前，AI 当前无法访问任何邮箱账号。",
+    sectionTranslation: "邮件翻译",
+    translateTargetLang: "默认目标语言",
+    translateTargetLangHint: "点击翻译时的默认目标语言，仍可在单封邮件内临时切换",
+    translateTargetLangAuto: "自动（跟随界面语言：{{lang}}）",
+    translateModel: "翻译提供商与模型",
+    translateModelHint: "默认自动使用 Paseo 快速模型；可按需覆盖提供商、模型与思考等级",
+    translateCustomPrompt: "附加翻译要求",
+    translateCustomPromptHint:
+      "可选的语气或术语偏好（如保留英文技术术语、使用正式商务语气）；安全边界与输出格式规则始终受保护。",
+    translateCustomPromptPlaceholder:
+      "例如：保留英文技术术语与产品名；译文简洁自然。",
+    translateCustomPromptSave: "保存要求",
+    translateCustomPromptClear: "清空",
     resetLabel: "恢复默认设置",
     resetHint: "将布局、轮询间隔、新邮件通知、阅读与 AI 选项重置为默认值",
     resetAction: "恢复默认",
@@ -1302,6 +1346,17 @@ const zhCN: EmailMessages = {
     sessionExisting: "发往指定已有会话",
     autoArchiveLabel: "执行完自动归档会话",
     autoArchiveHint: "每次触发运行结束后自动归档该临时后台会话",
+    cleanLaunchLabel: "干净启动 CLI（不加载插件）",
+    cleanLaunchHintFull:
+      "通过 Paseo launchWrap 完整隔离 CLI 插件以最快速度处理（{{flags}}），仍保留邮件工具",
+    cleanLaunchHintPartial:
+      "通过 Paseo launchWrap 尽力跳过 CLI 插件（{{flags}}）；未提供禁用参数的插件仍可能加载",
+    cleanLaunchHintGeneric:
+      "通过 Paseo launchWrap 自动识别底层 CLI 并跳过插件；无已知参数时原样透传",
+    cleanLaunchHintAuto:
+      "默认通过 Paseo launchWrap 跳过 CLI 扩展与插件以加快处理速度（Pi 完整隔离；Antigravity、Devin、Claude、OMP 尽力隔离）",
+    cleanLaunchHintOff:
+      "按常规方式加载用户/项目 CLI 扩展与插件（启动会较慢）",
     targetAgentLabel: "目标已有会话",
     targetAgentPlaceholder: "选择一个已有 Agent 会话",
     targetAgentIdPlaceholder: "或直接输入 Agent ID",
@@ -1375,10 +1430,14 @@ const zhCN: EmailMessages = {
     modeLabel: "交互模式",
     autoPrimaryWithTarget: "自动（Paseo 主模型：{{provider}} · {{model}}）",
     autoPrimary: "自动（跟随 Paseo 主模型）",
+    autoFastWithTarget: "自动（Paseo 快速模型：{{provider}} · {{model}}）",
+    autoFast: "自动（Paseo 快速模型）",
     followGlobal: "跟随全局默认（{{summary}}）",
     unavailable: "{{name}}（当前不可用）",
     followPrimaryModelWithName: "跟随 Paseo 主模型（{{model}}）",
     followPrimaryModel: "跟随 Paseo 主模型",
+    followFastModelWithName: "跟随 Paseo 快速模型（{{model}}）",
+    followFastModel: "跟随 Paseo 快速模型",
     followProviderDefaultWithName: "跟随 Provider 默认（{{model}}）",
     followProviderDefault: "跟随 Provider 默认",
     followDefaultWithName: "跟随默认（{{model}}）",
@@ -1386,6 +1445,7 @@ const zhCN: EmailMessages = {
     modelDefaultSuffix: "{{label}} · 默认",
     followModelDefaultThinking: "跟随模型默认（{{thinking}}）",
     followModelDefault: "跟随模型默认",
+    autoFastThinking: "自动（优先最快档位）",
     followProviderDefaultModeWithName: "跟随 Provider 默认（{{mode}}）",
     followProviderDefaultMode: "跟随 Provider 默认",
     followProviderDefaultModeNone: "跟随 Provider 默认（无模式选项）",

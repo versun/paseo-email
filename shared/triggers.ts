@@ -411,6 +411,59 @@ export function resolveAllowedEmailToolNames(
   return tools;
 }
 
+export const PASEO_INTERNAL_MCP_SERVER_NAME = "paseo";
+
+export const SAFE_TRIAGE_TOOL_POLICY_VERSION = 2;
+
+export const SAFE_TRIAGE_DENY_MESSAGE =
+  "This email trigger runs in Safe Triage mode; only allowed email_* tools are permitted.";
+
+export type SafeTriageToolRef =
+  | { kind: "mcp"; server: string; tool: string }
+  | { kind: "tool"; name: string };
+
+export interface SafeTriageToolPolicy {
+  preapproved: SafeTriageToolRef[];
+  unmatched: "deny";
+  denyMessage: string;
+}
+
+/**
+ * Builds the Paseo daemon `toolPolicy` for Safe Triage trigger sessions.
+ *
+ * Mirrors Paseo's own multi-shape convention (`VOICE_SPEAK_TOOLS`) for internal `paseo` tools:
+ * - `{ kind: "mcp", server: "paseo", tool }` for MCP-aware providers (Claude, Codex, OpenCode,
+ *   Pi, Antigravity, standard ACP) and native Codex/OpenCode MCP preapproval hooks.
+ * - `{ kind: "tool", name }` and `{ kind: "tool", name: "paseo_" + name }` for providers that
+ *   emit native or prefixed tool names without `request.mcp`.
+ * - COMPAT(devin-acp): `{ kind: "tool", name: "Calling <tool> from paseo" }` for Devin CLI ACP
+ *   until Paseo's ACP adapter reads `_meta["cognition.ai/toolName"]` into structured MCP identity.
+ */
+export function buildSafeTriageToolPolicy(
+  allowedToolNames: readonly string[],
+): SafeTriageToolPolicy {
+  const uniqueNames = [...new Set(allowedToolNames.map((n) => n.trim()).filter(Boolean))];
+  const preapproved: SafeTriageToolRef[] = [];
+
+  for (const name of uniqueNames) {
+    preapproved.push(
+      { kind: "mcp", server: PASEO_INTERNAL_MCP_SERVER_NAME, tool: name },
+      { kind: "tool", name },
+      { kind: "tool", name: `${PASEO_INTERNAL_MCP_SERVER_NAME}_${name}` },
+      // COMPAT(devin-acp): Devin CLI sends tool name in `_meta["cognition.ai/toolName"]` and
+      // title `"Calling <tool> from paseo"`; Paseo ACP currently leaves `request.mcp` undefined
+      // and forwards `title` as `request.name`. Scoped strictly to daemon-reserved `"paseo"`.
+      { kind: "tool", name: `Calling ${name} from ${PASEO_INTERNAL_MCP_SERVER_NAME}` },
+    );
+  }
+
+  return {
+    preapproved,
+    unmatched: "deny",
+    denyMessage: SAFE_TRIAGE_DENY_MESSAGE,
+  };
+}
+
 export interface TriggerMatchEvent {
   event: TriggerEventType;
   source: "sync_receive" | "local_ui" | "agent_tool" | "remote_sync";

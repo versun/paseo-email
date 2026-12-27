@@ -15,6 +15,7 @@ import {
   type MessageDetail,
   type StoredFolder,
   type TranslateTargetLanguage,
+  type TranslateTargetLanguageSetting,
 } from "../shared/contracts";
 import {
   buildPrintDocumentTitle,
@@ -171,6 +172,8 @@ interface MailDetailProps {
   blockTrackingLinks: boolean;
   aiToolsEnabled: boolean;
   aiAllowedAccountIds: readonly string[];
+  defaultTranslateTargetLang?: TranslateTargetLanguageSetting;
+  translateConfigKey?: string;
   onBack?: () => void;
   onReply: (message: MessageDetail, all: boolean) => void;
   onForward: (message: MessageDetail) => void;
@@ -205,6 +208,8 @@ export function MailDetail({
   blockTrackingLinks,
   aiToolsEnabled,
   aiAllowedAccountIds,
+  defaultTranslateTargetLang = "auto",
+  translateConfigKey = "",
   onBack,
   onReply,
   onForward,
@@ -230,8 +235,8 @@ export function MailDetail({
 
   const messageKey = message ? `${message.accountId}:${message.id}` : null;
   const defaultTranslateLang = useMemo(
-    () => resolveDefaultTranslateLanguage(locale),
-    [locale],
+    () => resolveDefaultTranslateLanguage(locale, defaultTranslateTargetLang),
+    [locale, defaultTranslateTargetLang],
   );
 
   const [imagesOverride, setImagesOverride] = useState<{
@@ -268,7 +273,7 @@ export function MailDetail({
   const [translateState, setTranslateState] = useState<{
     messageKey: string;
     active: boolean;
-    targetLang: TranslateTargetLanguage;
+    targetLang: TranslateTargetLanguage | null;
   } | null>(null);
   const [langPickerMessageKey, setLangPickerMessageKey] = useState<string | null>(null);
 
@@ -325,7 +330,7 @@ export function MailDetail({
     translateState?.messageKey === messageKey &&
     translateState.active;
   const translateTargetLang: TranslateTargetLanguage =
-    messageKey !== null && translateState?.messageKey === messageKey
+    messageKey !== null && translateState?.messageKey === messageKey && translateState.targetLang
       ? translateState.targetLang
       : defaultTranslateLang;
 
@@ -381,9 +386,9 @@ export function MailDetail({
       if (prev && prev.messageKey === messageKey) {
         return { ...prev, active: !prev.active };
       }
-      return { messageKey, active: true, targetLang: defaultTranslateLang };
+      return { messageKey, active: true, targetLang: null };
     });
-  }, [messageKey, translateAllowed, defaultTranslateLang]);
+  }, [messageKey, translateAllowed]);
 
   const handleShowOriginal = useCallback(() => {
     if (!messageKey) return;
@@ -766,7 +771,14 @@ export function MailDetail({
   });
 
   const translateQuery = useQuery({
-    queryKey: ["email", "translate", message?.accountId, message?.id, translateTargetLang],
+    queryKey: [
+      "email",
+      "translate",
+      message?.accountId,
+      message?.id,
+      translateTargetLang,
+      translateConfigKey,
+    ],
     queryFn: () =>
       translateMessage({
         accountId: message!.accountId,

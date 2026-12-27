@@ -21,6 +21,7 @@ import { Animated, Easing, Platform, Pressable, Text, View } from "react-native"
 import {
   computeAnchoredDropdownLayout,
   describeProviderModelSummary,
+  extractMetadataGenerationProviders,
   extractPreferredProviders,
   FALLBACK_THINKING_OPTIONS,
   getModeDisplayLabel,
@@ -28,10 +29,12 @@ import {
   getProviderDisplayLabel,
   getSelectableModels,
   normalizeAgentModelFields,
+  resolveMetadataGenerationTarget,
   resolvePaseoPrimaryTarget,
   resolveProviderDefaultModel,
   supportsThinkingOption,
   type AnchoredDropdownLayout,
+  type PreferredProviderSpec,
   type ProviderCatalogEntry,
   type ProviderModeOption,
   type RectMetrics,
@@ -40,12 +43,14 @@ import { useEmailTranslation } from "./i18n";
 
 const NO_ENTRIES: readonly ProviderCatalogEntry[] = [];
 const NO_PREFERRED: readonly string[] = [];
+const NO_METADATA_SPECS: readonly PreferredProviderSpec[] = [];
 const NO_MODES: readonly ProviderModeOption[] = [];
 
 export interface PaseoProviderCatalog {
   entries: readonly ProviderCatalogEntry[];
   preferredProviders: readonly string[];
   primaryTarget: ReturnType<typeof resolvePaseoPrimaryTarget>;
+  fastTarget: ReturnType<typeof resolveMetadataGenerationTarget>;
   isLoading: boolean;
   isError: boolean;
 }
@@ -587,6 +592,7 @@ export function usePaseoProviderCatalog(hostId = "default", enabled = true): Pas
       return {
         entries: (snapshot.entries as readonly ProviderCatalogEntry[] | undefined) ?? [],
         preferredProviders: extractPreferredProviders(configResult),
+        metadataGenerationProviders: extractMetadataGenerationProviders(configResult),
       };
     },
   });
@@ -604,7 +610,11 @@ export function usePaseoProviderCatalog(hostId = "default", enabled = true): Pas
           queryKey,
           (
             prev:
-              | { entries: readonly ProviderCatalogEntry[]; preferredProviders: readonly string[] }
+              | {
+                  entries: readonly ProviderCatalogEntry[];
+                  preferredProviders: readonly string[];
+                  metadataGenerationProviders: readonly PreferredProviderSpec[];
+                }
               | undefined,
           ) => (prev ? { ...prev, entries: payload.entries! } : prev),
         );
@@ -616,15 +626,22 @@ export function usePaseoProviderCatalog(hostId = "default", enabled = true): Pas
 
   const entries = query.data?.entries ?? NO_ENTRIES;
   const preferredProviders = query.data?.preferredProviders ?? NO_PREFERRED;
+  const metadataGenerationProviders =
+    query.data?.metadataGenerationProviders ?? NO_METADATA_SPECS;
   const primaryTarget = useMemo(
     () => resolvePaseoPrimaryTarget(entries, preferredProviders),
     [entries, preferredProviders],
+  );
+  const fastTarget = useMemo(
+    () => resolveMetadataGenerationTarget(entries, metadataGenerationProviders),
+    [entries, metadataGenerationProviders],
   );
 
   return {
     entries,
     preferredProviders,
     primaryTarget,
+    fastTarget,
     isLoading: query.isLoading,
     isError: query.isError,
   };
@@ -638,6 +655,8 @@ export function AgentModelPicker({
   thinking,
   modeId,
   defaultProviderModel = "",
+  preferFastAuto = false,
+  disabled = false,
   onChange,
   theme,
   compact = true,
@@ -649,6 +668,8 @@ export function AgentModelPicker({
   thinking: string;
   modeId?: string;
   defaultProviderModel?: string;
+  preferFastAuto?: boolean;
+  disabled?: boolean;
   onChange: (next: AgentModelPickerValue) => void;
   theme: PluginTheme;
   compact?: boolean;
@@ -674,8 +695,11 @@ export function AgentModelPicker({
   );
   const hasGlobalDefault = Boolean(globalDefault.provider);
 
+  const autoTarget = preferFastAuto
+    ? (catalog.fastTarget ?? catalog.primaryTarget)
+    : catalog.primaryTarget;
   const effectiveProviderId =
-    trimmedProvider || globalDefault.provider || catalog.primaryTarget?.provider || "";
+    trimmedProvider || globalDefault.provider || autoTarget?.provider || "";
   const effectiveEntry = useMemo(
     () => catalog.entries.find((e) => e.provider === effectiveProviderId) ?? null,
     [catalog.entries, effectiveProviderId],
@@ -719,15 +743,27 @@ export function AgentModelPicker({
 
   const inheritsGlobalModel =
     !trimmedProvider && hasGlobalDefault && Boolean(globalDefault.model);
+  const inheritsFastAutoModel =
+    !trimmedProvider && !hasGlobalDefault && preferFastAuto && Boolean(catalog.fastTarget);
   const inheritedModelId = inheritsGlobalModel
     ? globalDefault.model!
-    : providerDefaultModel?.id || "";
+    : inheritsFastAutoModel
+      ? catalog.fastTarget!.modelId
+      : providerDefaultModel?.id || "";
   const inheritedModelObj = useMemo(
     () =>
-      inheritedModelId
-        ? selectableModels.find((m) => m.id === inheritedModelId) ?? null
-        : providerDefaultModel,
-    [selectableModels, inheritedModelId, providerDefaultModel],
+      inheritsFastAutoModel
+        ? catalog.fastTarget!.model
+        : inheritedModelId
+          ? selectableModels.find((m) => m.id === inheritedModelId) ?? null
+          : providerDefaultModel,
+    [
+      inheritsFastAutoModel,
+      catalog.fastTarget,
+      selectableModels,
+      inheritedModelId,
+      providerDefaultModel,
+    ],
   );
   const activeModelObj = useMemo(
     () =>
@@ -742,12 +778,24 @@ export function AgentModelPicker({
       ? t("modelPicker.followGlobal", {
           summary: describeProviderModelSummary(defaultProviderModel, catalog.entries),
         })
-      : catalog.primaryTarget
-        ? t("modelPicker.autoPrimaryWithTarget", {
-            provider: catalog.primaryTarget.providerLabel,
-            model: catalog.primaryTarget.modelLabel,
-          })
-        : t("modelPicker.autoPrimary");
+      : preferFastAuto
+        ? catalog.fastTarget
+          ? t("modelPicker.autoFastWithTarget", {
+              provider: catalog.fastTarget.providerLabel,
+              model: catalog.fastTarget.modelLabel,
+            })
+          : catalog.primaryTarget
+            ? t("modelPicker.autoPrimaryWithTarget", {
+                provider: catalog.primaryTarget.providerLabel,
+                model: catalog.primaryTarget.modelLabel,
+              })
+            : t("modelPicker.autoFast")
+        : catalog.primaryTarget
+          ? t("modelPicker.autoPrimaryWithTarget", {
+              provider: catalog.primaryTarget.providerLabel,
+              model: catalog.primaryTarget.modelLabel,
+            })
+          : t("modelPicker.autoPrimary");
 
     const opts: InlineSelectOption[] = [
       { label: defaultLabel, value: "" },
@@ -768,7 +816,9 @@ export function AgentModelPicker({
   }, [
     hasGlobalDefault,
     defaultProviderModel,
+    preferFastAuto,
     catalog.entries,
+    catalog.fastTarget,
     catalog.primaryTarget,
     enabledEntries,
     trimmedProvider,
@@ -783,9 +833,13 @@ export function AgentModelPicker({
           : inheritedModelId
             ? t("modelPicker.followDefaultWithName", { model: inheritedModelId })
             : t("modelPicker.followDefault")
-        : catalog.primaryTarget
-          ? t("modelPicker.followPrimaryModelWithName", { model: catalog.primaryTarget.modelLabel })
-          : t("modelPicker.followPrimaryModel")
+        : preferFastAuto && catalog.fastTarget
+          ? t("modelPicker.followFastModelWithName", { model: catalog.fastTarget.modelLabel })
+          : catalog.primaryTarget
+            ? t("modelPicker.followPrimaryModelWithName", { model: catalog.primaryTarget.modelLabel })
+            : preferFastAuto
+              ? t("modelPicker.followFastModel")
+              : t("modelPicker.followPrimaryModel")
       : providerDefaultModel
         ? t("modelPicker.followProviderDefaultWithName", {
             model: getModelDisplayLabel(providerDefaultModel),
@@ -821,6 +875,8 @@ export function AgentModelPicker({
     trimmedProvider,
     trimmedModel,
     hasGlobalDefault,
+    preferFastAuto,
+    catalog.fastTarget,
     catalog.primaryTarget,
     providerDefaultModel,
     inheritedModelObj,
@@ -835,11 +891,13 @@ export function AgentModelPicker({
       : catalog.entries.length > 0
         ? []
         : FALLBACK_THINKING_OPTIONS;
-    const defaultLabel = activeModelObj?.defaultThinkingOptionId
-      ? t("modelPicker.followModelDefaultThinking", {
-          thinking: activeModelObj.defaultThinkingOptionId,
-        })
-      : t("modelPicker.followModelDefault");
+    const defaultLabel = preferFastAuto
+      ? t("modelPicker.autoFastThinking")
+      : activeModelObj?.defaultThinkingOptionId
+        ? t("modelPicker.followModelDefaultThinking", {
+            thinking: activeModelObj.defaultThinkingOptionId,
+          })
+        : t("modelPicker.followModelDefault");
     const opts: InlineSelectOption[] = [
       { label: defaultLabel, value: "" },
       ...rawOptions.map((o) => ({ value: o.id, label: o.label })),
@@ -848,7 +906,7 @@ export function AgentModelPicker({
       opts.push({ value: trimmedThinking, label: trimmedThinking });
     }
     return opts;
-  }, [activeModelObj, catalog.entries.length, trimmedThinking, t]);
+  }, [activeModelObj, catalog.entries.length, preferFastAuto, trimmedThinking, t]);
 
   const modeOptions = useMemo(() => {
     const defaultLabel = providerDefaultMode
@@ -885,8 +943,8 @@ export function AgentModelPicker({
     null,
   );
   useEffect(() => {
-    if (!open) setOpenField(null);
-  }, [open]);
+    if (!open || disabled) setOpenField(null);
+  }, [open, disabled]);
 
   const labelProps = (
     key:
@@ -896,14 +954,20 @@ export function AgentModelPicker({
       | "modelPicker.modeLabel",
   ) => (compact ? { inlineLabel: t(key) } : { label: t(key) });
 
-  const emitChange = (next: AgentModelPickerValue) =>
+  const emitChange = (next: AgentModelPickerValue) => {
+    if (disabled) return;
     onChange(showModePicker ? { ...next, modeId: next.modeId ?? trimmedModeId } : next);
+  };
 
   const closePicker = useCallback(() => setOpenField(null), []);
+  const toggleField = (field: "provider" | "model" | "thinking" | "mode") => {
+    if (disabled) return;
+    setOpenField((c) => (c === field ? null : field));
+  };
   const cancelLabel = t("app.cancel");
 
   return (
-    <View style={{ gap: compact ? 8 : 10 }}>
+    <View style={{ gap: compact ? 8 : 10, opacity: disabled ? 0.6 : 1 }}>
       <InlineSelect
         {...labelProps("modelPicker.providerLabel")}
         compact={compact}
@@ -911,7 +975,7 @@ export function AgentModelPicker({
         options={providerOptions}
         expanded={openField === "provider"}
         cancelLabel={cancelLabel}
-        onToggle={() => setOpenField((c) => (c === "provider" ? null : "provider"))}
+        onToggle={() => toggleField("provider")}
         onClose={closePicker}
         onValueChange={(nextProvider) => {
           setOpenField(null);
@@ -927,7 +991,7 @@ export function AgentModelPicker({
         options={modelOptions}
         expanded={openField === "model"}
         cancelLabel={cancelLabel}
-        onToggle={() => setOpenField((c) => (c === "model" ? null : "model"))}
+        onToggle={() => toggleField("model")}
         onClose={closePicker}
         onValueChange={(nextModel) => {
           setOpenField(null);
@@ -959,7 +1023,7 @@ export function AgentModelPicker({
           options={thinkingOptionsList}
           expanded={openField === "thinking"}
           cancelLabel={cancelLabel}
-          onToggle={() => setOpenField((c) => (c === "thinking" ? null : "thinking"))}
+          onToggle={() => toggleField("thinking")}
           onClose={closePicker}
           onValueChange={(nextThinking) => {
             setOpenField(null);
@@ -981,7 +1045,7 @@ export function AgentModelPicker({
           options={modeOptions}
           expanded={openField === "mode"}
           cancelLabel={cancelLabel}
-          onToggle={() => setOpenField((c) => (c === "mode" ? null : "mode"))}
+          onToggle={() => toggleField("mode")}
           onClose={closePicker}
           onValueChange={(nextModeId) => {
             setOpenField(null);

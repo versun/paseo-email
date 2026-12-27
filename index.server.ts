@@ -1,8 +1,13 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { EmailAgentTools } from "./server/agent-tools";
+import { CleanLaunchManager } from "./server/clean-launch";
 import { EmailService } from "./server/service";
-import { EmailTranslator } from "./server/translate";
+import {
+  DEFAULT_TRANSLATE_SETTINGS,
+  EmailTranslator,
+  type TranslateSettingsConfig,
+} from "./server/translate";
 import { EmailTriggerEngine } from "./server/triggers";
 import {
   batchMessagesRpc,
@@ -40,8 +45,10 @@ import {
 export default function contribute(server: PluginServerContext) {
   const service = new EmailService({ notifications: server.notifications });
   service.configure({ syncIntervalMinutes: 5, notifyNewMail: true });
-  const agentTools = new EmailAgentTools(service);
+  const cleanLaunch = new CleanLaunchManager({ dataDir: service.storage.dataDir });
+  const agentTools = new EmailAgentTools(service, undefined, { cleanLaunch });
   const settings = server.registerSettings(EmailSettings);
+  let translateSettings: TranslateSettingsConfig = { ...DEFAULT_TRANSLATE_SETTINGS };
 
   const applySettings = (state: Awaited<ReturnType<typeof settings.read>>) => {
     if (state.status === "ready") {
@@ -58,8 +65,15 @@ export default function contribute(server: PluginServerContext) {
         aiAllowBackgroundAgents: false,
         aiAllowedAccountIds: state.values.aiAllowedAccountIds,
       });
+      translateSettings = {
+        provider: state.values.translateProvider ?? "",
+        model: state.values.translateModel ?? "",
+        thinking: state.values.translateThinking ?? "",
+        customPrompt: state.values.translateCustomPrompt ?? "",
+      };
     } else {
       agentTools.configure({ aiToolsEnabled: false });
+      translateSettings = { ...DEFAULT_TRANSLATE_SETTINGS };
     }
   };
 
@@ -68,6 +82,7 @@ export default function contribute(server: PluginServerContext) {
     .then(applySettings)
     .catch(() => {
       agentTools.configure({ aiToolsEnabled: false });
+      translateSettings = { ...DEFAULT_TRANSLATE_SETTINGS };
     });
   const stopSettings = settings.subscribe((state) => {
     applySettings(state);
@@ -76,6 +91,7 @@ export default function contribute(server: PluginServerContext) {
   const serverPaseo = (server as unknown as { paseo?: PaseoApi }).paseo ?? null;
   const translator = new EmailTranslator(service, {
     getAiConfig: () => agentTools.getConfig(),
+    getTranslateConfig: () => translateSettings,
     settingsReady,
   });
   const triggers = new EmailTriggerEngine({

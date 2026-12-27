@@ -38,9 +38,11 @@ import {
   resolveEffectiveTriggerActions,
   resolveGlobalAiAllowedActions,
 } from "../shared/triggers";
+import { CleanLaunchManager, resolveCleanLaunchWrap } from "./clean-launch";
 import type { EmailEventOrigin, EmailService } from "./service";
 
 export const EMAIL_TRIGGER_METADATA_KEY = "email.trigger";
+export const EMAIL_TRANSLATE_METADATA_KEY = "email.translate";
 
 export interface EmailTriggerOriginTracker {
   runId: string;
@@ -55,6 +57,7 @@ export interface EmailTriggerAgentMetadata {
   allowedAccountIds: string[];
   allowCascade: boolean;
   cascadeDepth: number;
+  cleanLaunch?: boolean;
 }
 
 export function parseEmailTriggerMetadata(
@@ -97,6 +100,7 @@ export function parseEmailTriggerMetadata(
     allowedAccountIds,
     allowCascade: obj.allowCascade === true,
     cascadeDepth,
+    cleanLaunch: obj.cleanLaunch !== false,
   };
 }
 
@@ -920,6 +924,7 @@ export function buildTriggerEmailSystemPrompt(
 
 export class EmailAgentTools {
   private readonly service: EmailService;
+  private readonly cleanLaunch: CleanLaunchManager;
   private config: EmailAiConfig;
   private ready: Promise<void>;
   private activeTriggerContextResolver?: (agentId: string) => EmailTriggerAgentMetadata | null;
@@ -930,9 +935,11 @@ export class EmailAgentTools {
   constructor(
     service: EmailService,
     initialConfig?: Partial<EmailAiConfig>,
-    options?: { ready?: Promise<void> },
+    options?: { ready?: Promise<void>; cleanLaunch?: CleanLaunchManager },
   ) {
     this.service = service;
+    this.cleanLaunch =
+      options?.cleanLaunch ?? new CleanLaunchManager({ dataDir: service.storage.dataDir });
     this.config = {
       ...DEFAULT_EMAIL_AI_CONFIG,
       ...initialConfig,
@@ -1283,13 +1290,26 @@ export class EmailAgentTools {
       }
       if (request.purpose === "history") return;
       if (
-        request.metadata &&
-        (request.metadata as Record<string, unknown>)["email.translate"] === true
+        (request.metadata &&
+          (request.metadata as Record<string, unknown>)[EMAIL_TRANSLATE_METADATA_KEY] === true) ||
+        request.labels?.[EMAIL_TRANSLATE_METADATA_KEY] === "1"
       ) {
-        return;
+        const wrap = await resolveCleanLaunchWrap({
+          enabled: true,
+          existingWrap: request.wrap,
+          providerId: request.provider,
+          cleanLaunch: this.cleanLaunch,
+          paseo: context?.paseo,
+        });
+        if (!wrap) return;
+        return {
+          ...request,
+          wrap,
+        };
       }
       await this.ready;
 
+      const storedTriggerMeta = parseEmailTriggerMetadata(request.metadata);
       const triggerMeta = this.resolveTriggerContext(request.agentId, request.metadata);
       if (triggerMeta) {
         if (!this.config.aiToolsEnabled) return;
@@ -1307,8 +1327,22 @@ export class EmailAgentTools {
         const selectedTools = request.capabilities.tools
           ? this.buildToolsByName(allowedNames).filter((tool) => !disabled.has(tool.name))
           : [];
+        const isOwnedTriggerSession =
+          storedTriggerMeta !== null || Boolean(request.labels?.["email.trigger.rule"]);
+        const cleanLaunchEnabled = isOwnedTriggerSession
+          ? storedTriggerMeta
+            ? storedTriggerMeta.cleanLaunch !== false
+            : triggerMeta.cleanLaunch !== false
+          : false;
+        const wrap = await resolveCleanLaunchWrap({
+          enabled: cleanLaunchEnabled,
+          existingWrap: request.wrap,
+          providerId: request.provider,
+          cleanLaunch: this.cleanLaunch,
+          paseo: context?.paseo,
+        });
         if (selectedTools.length === 0) {
-          return;
+          return wrap ? { ...request, wrap } : undefined;
         }
         return {
           ...request,
@@ -1321,6 +1355,7 @@ export class EmailAgentTools {
                 ],
               }
             : {}),
+          ...(wrap ? { wrap } : {}),
         };
       }
 

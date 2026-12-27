@@ -34,6 +34,7 @@ import {
   type MessageSummary,
   type StoredFolder,
   type SubscribedMailbox,
+  type TranslateTargetLanguageSetting,
 } from "../shared/contracts";
 import {
   buildForwardSubject,
@@ -187,6 +188,12 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     settings.status === "ready" ? settings.values.aiAllowedActions : undefined;
   const aiAllowedAccountIds =
     settings.status === "ready" ? settings.values.aiAllowedAccountIds : [];
+  const translateTargetLangSetting: TranslateTargetLanguageSetting =
+    settings.status === "ready" ? settings.values.translateTargetLang : "auto";
+  const translateConfigKey =
+    settings.status === "ready"
+      ? `${settings.values.translateProvider}\0${settings.values.translateModel}\0${settings.values.translateThinking}\0${settings.values.translateCustomPrompt}`
+      : "";
   const syncIntervalMinutes =
     settings.status === "ready" ? settings.values.syncIntervalMinutes : 5;
   const persistedUnifiedFolders =
@@ -4035,6 +4042,8 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
         blockTrackingLinks={blockTrackingLinks}
         aiToolsEnabled={settings.status === "ready" && Boolean(settings.values.aiToolsEnabled)}
         aiAllowedAccountIds={aiAllowedAccountIds}
+        defaultTranslateTargetLang={translateTargetLangSetting}
+        translateConfigKey={translateConfigKey}
         onBack={layout.compact ? () => updateSelectedMessageRef(null) : undefined}
         onReply={handleReply}
         onForward={handleForward}

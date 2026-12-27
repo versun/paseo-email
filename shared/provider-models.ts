@@ -27,6 +27,7 @@ export interface ProviderCatalogEntry {
   label?: string;
   status?: string;
   enabled?: boolean;
+  launchWrap?: boolean;
   models?: readonly ProviderModelOption[];
   modes?: readonly ProviderModeOption[];
   defaultModeId?: string | null;

@@ -230,6 +230,58 @@ export const OutgoingAttachmentSchema = z.object({
 });
 export type OutgoingAttachment = z.infer<typeof OutgoingAttachmentSchema>;
 
+export const MAX_TRANSLATE_CUSTOM_PROMPT_CHARS = 500;
+
+export const TranslateTargetLanguageSchema = z.enum([
+  "zh-CN",
+  "en",
+  "ja",
+  "ko",
+  "es",
+  "fr",
+  "de",
+]);
+export type TranslateTargetLanguage = z.infer<typeof TranslateTargetLanguageSchema>;
+
+export const TranslateTargetLanguageSettingSchema = z.union([
+  z.literal("auto"),
+  TranslateTargetLanguageSchema,
+]);
+export type TranslateTargetLanguageSetting = z.infer<typeof TranslateTargetLanguageSettingSchema>;
+
+export interface TranslateTargetLanguageOption {
+  readonly code: TranslateTargetLanguage;
+  readonly label: string;
+  readonly promptName: string;
+}
+
+export const TRANSLATE_TARGET_LANGUAGES: readonly TranslateTargetLanguageOption[] = [
+  { code: "zh-CN", label: "简体中文", promptName: "Simplified Chinese (简体中文)" },
+  { code: "en", label: "English", promptName: "English" },
+  { code: "ja", label: "日本語", promptName: "Japanese (日本語)" },
+  { code: "ko", label: "한국어", promptName: "Korean (한국어)" },
+  { code: "es", label: "Español", promptName: "Spanish (Español)" },
+  { code: "fr", label: "Français", promptName: "French (Français)" },
+  { code: "de", label: "Deutsch", promptName: "German (Deutsch)" },
+];
+
+export function resolveDefaultTranslateLanguage(
+  locale: string,
+  preferred?: TranslateTargetLanguageSetting | null,
+): TranslateTargetLanguage {
+  if (preferred && preferred !== "auto") {
+    return preferred;
+  }
+  const lower = locale.trim().toLowerCase();
+  if (lower.startsWith("zh")) return "zh-CN";
+  if (lower.startsWith("ja")) return "ja";
+  if (lower.startsWith("ko")) return "ko";
+  if (lower.startsWith("es")) return "es";
+  if (lower.startsWith("fr")) return "fr";
+  if (lower.startsWith("de")) return "de";
+  return "en";
+}
+
 export const EmailSettings = defineSettings({
   id: "email",
   scope: "host",
@@ -249,6 +301,11 @@ export const EmailSettings = defineSettings({
     aiAllowedActions: z.array(TriggerActionSchema).optional(),
     aiAllowBackgroundAgents: z.boolean().default(false),
     aiAllowedAccountIds: z.array(SafeAccountIdSchema).default([]),
+    translateTargetLang: TranslateTargetLanguageSettingSchema.default("auto"),
+    translateProvider: z.string().trim().max(128).default(""),
+    translateModel: z.string().trim().max(256).default(""),
+    translateThinking: z.string().trim().max(64).default(""),
+    translateCustomPrompt: z.string().max(MAX_TRANSLATE_CUSTOM_PROMPT_CHARS).default(""),
   }),
 });
 
@@ -305,44 +362,6 @@ export const getMessageRawRpc = defineRpc({
     available: z.boolean(),
   }),
 });
-
-export const TranslateTargetLanguageSchema = z.enum([
-  "zh-CN",
-  "en",
-  "ja",
-  "ko",
-  "es",
-  "fr",
-  "de",
-]);
-export type TranslateTargetLanguage = z.infer<typeof TranslateTargetLanguageSchema>;
-
-export interface TranslateTargetLanguageOption {
-  readonly code: TranslateTargetLanguage;
-  readonly label: string;
-  readonly promptName: string;
-}
-
-export const TRANSLATE_TARGET_LANGUAGES: readonly TranslateTargetLanguageOption[] = [
-  { code: "zh-CN", label: "简体中文", promptName: "Simplified Chinese (简体中文)" },
-  { code: "en", label: "English", promptName: "English" },
-  { code: "ja", label: "日本語", promptName: "Japanese (日本語)" },
-  { code: "ko", label: "한국어", promptName: "Korean (한국어)" },
-  { code: "es", label: "Español", promptName: "Spanish (Español)" },
-  { code: "fr", label: "Français", promptName: "French (Français)" },
-  { code: "de", label: "Deutsch", promptName: "German (Deutsch)" },
-];
-
-export function resolveDefaultTranslateLanguage(locale: string): TranslateTargetLanguage {
-  const lower = locale.trim().toLowerCase();
-  if (lower.startsWith("zh")) return "zh-CN";
-  if (lower.startsWith("ja")) return "ja";
-  if (lower.startsWith("ko")) return "ko";
-  if (lower.startsWith("es")) return "es";
-  if (lower.startsWith("fr")) return "fr";
-  if (lower.startsWith("de")) return "de";
-  return "en";
-}
 
 export const TranslateMessageOutputSchema = z.discriminatedUnion("status", [
   z.object({
@@ -761,6 +780,7 @@ export const TriggerRuleSchema = z.object({
     .default(["move", "mark_read", "star", "save_draft"]),
   sessionMode: TriggerSessionModeSchema.default("fresh"),
   autoArchive: z.boolean().default(true),
+  cleanLaunch: z.boolean().default(true),
   reuseAgentId: z.string().trim().min(1).nullable().optional(),
   reuseSessionSignature: z.string().trim().min(1).nullable().optional(),
   targetAgentId: z.string().trim().max(256).optional(),
@@ -793,6 +813,7 @@ export const TriggerRuleInputSchema = z.object({
     .default(["move", "mark_read", "star", "save_draft"]),
   sessionMode: TriggerSessionModeSchema.default("fresh"),
   autoArchive: z.boolean().default(true),
+  cleanLaunch: z.boolean().optional(),
   targetAgentId: z.string().trim().max(256).optional(),
   providerModel: OptionalProviderModelSchema.optional(),
   agentProvider: OptionalModelTokenSchema.max(128).optional(),
