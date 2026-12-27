@@ -115,6 +115,23 @@ test("buildCleanLaunchArgv rewrites pi, omp, antigravity, devin, and claude idem
     "in-process",
   ]);
 
+  // Paseo also runs an ACP session's terminal commands behind the same wrap: only Devin's own
+  // `acp` launch may be rewritten, every other command must run exactly as requested.
+  for (const [command, args] of [
+    ["bash", ["-c", "ls -la && git status"]],
+    ["git", ["status"]],
+  ] as const) {
+    const shellCommand = buildCleanLaunchArgv({
+      providerHint: "devin",
+      command,
+      args,
+      devinEmptyConfigPath: devinCfg,
+    });
+    assert.equal(shellCommand.command, command);
+    assert.deepEqual(shellCommand.args, args);
+    assert.deepEqual(shellCommand.appliedFlags, []);
+  }
+
   // Claude
   const claude = buildCleanLaunchArgv({
     providerHint: "claude",
@@ -209,6 +226,17 @@ test("CleanLaunchManager POSIX and Windows wrappers execute and preserve exact a
         trickyArg,
       ]);
 
+      // Terminal commands of a Devin ACP session run behind the same wrap and must stay untouched.
+      assert.deepEqual(await runPosix("devin", ["-c", trickyArg]), ["-c", trickyArg]);
+      const devinWrap = (await posixMgr.buildLaunchWrap("devin")).wrap;
+      assert.ok(devinWrap);
+      assert.equal(
+        execFileSync(devinWrap[0], [...devinWrap.slice(1), "bash", "-c", "printf 'a b' && printf ok"], {
+          encoding: "utf8",
+        }),
+        "a bok",
+      );
+
       assert.deepEqual(await runPosix("claude", ["--version"]), ["--version"]);
       assert.deepEqual(await runPosix("unknown-provider", ["run", trickyArg]), ["run", trickyArg]);
     }
@@ -237,6 +265,13 @@ test("CleanLaunchManager POSIX and Windows wrappers execute and preserve exact a
       "--model",
       "opus",
     ]);
+
+    const winShellOut = execFileSync(
+      winExe,
+      [...winWrapArgs, process.execPath, echoScript, "/c", "git status"],
+      { encoding: "utf8" },
+    );
+    assert.deepEqual(JSON.parse(winShellOut), ["/c", "git status"]);
 
     // Windows without standalone node.exe gracefully skips wrap
     const winNoNode = new CleanLaunchManager({
@@ -656,6 +691,17 @@ test("TriggerRule cleanLaunch defaults to true, persists in agent metadata, and 
       updatedAt: "2026-12-26T00:00:00.000Z",
     });
     assert.equal(parsedLegacyRule.cleanLaunch, true);
+
+    // Full Agent rules skip CLI plugins by default too
+    assert.equal(
+      TriggerRuleSchema.parse({
+        ...parsedLegacyRule,
+        cleanLaunch: undefined,
+        executionMode: "full_agent",
+        workspaceId: "ws-1",
+      }).cleanLaunch,
+      true,
+    );
 
     // parseEmailTriggerMetadata defaults missing cleanLaunch to true and respects false
     assert.equal(

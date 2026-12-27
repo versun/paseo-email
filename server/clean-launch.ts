@@ -156,6 +156,18 @@ case "$profile" in
     ;;
 
   devin)
+    # Paseo runs an ACP session's terminal commands (bash, git, ...) behind the same wrap, so
+    # anything without the acp subcommand is not Devin's own launch and must stay untouched.
+    has_acp=0
+    for arg in "$@"; do
+      if [ "$arg" = "acp" ]; then
+        has_acp=1
+        break
+      fi
+    done
+    if [ "$has_acp" = 0 ]; then
+      exec "$cmd" "$@"
+    fi
     need_cfg=0
     if [ -n "$devin_cfg" ] && ! has_flag --config "$@"; then
       need_cfg=1
@@ -164,42 +176,26 @@ case "$profile" in
     if ! has_flag --process-model "$@"; then
       need_pm=1
     fi
-    has_acp=0
-    for arg in "$@"; do
-      if [ "$arg" = "acp" ]; then
-        has_acp=1
-        break
-      fi
-    done
-    if [ "$has_acp" = 1 ]; then
-      count="$#"
-      inserted=0
-      i=0
-      while [ "$i" -lt "$count" ]; do
-        a="$1"
-        shift
-        if [ "$inserted" = 0 ] && [ "$a" = "acp" ]; then
-          if [ "$need_cfg" = 1 ]; then
-            set -- "$@" --config "$devin_cfg"
-          fi
-          set -- "$@" "$a"
-          if [ "$need_pm" = 1 ]; then
-            set -- "$@" --process-model in-process
-          fi
-          inserted=1
-        else
-          set -- "$@" "$a"
+    count="$#"
+    inserted=0
+    i=0
+    while [ "$i" -lt "$count" ]; do
+      a="$1"
+      shift
+      if [ "$inserted" = 0 ] && [ "$a" = "acp" ]; then
+        if [ "$need_cfg" = 1 ]; then
+          set -- "$@" --config "$devin_cfg"
         fi
-        i=$((i + 1))
-      done
-    else
-      if [ "$need_pm" = 1 ]; then
-        set -- --process-model in-process "$@"
+        set -- "$@" "$a"
+        if [ "$need_pm" = 1 ]; then
+          set -- "$@" --process-model in-process
+        fi
+        inserted=1
+      else
+        set -- "$@" "$a"
       fi
-      if [ "$need_cfg" = 1 ]; then
-        set -- --config "$devin_cfg" "$@"
-      fi
-    fi
+      i=$((i + 1))
+    done
     exec "$cmd" "$@"
     ;;
 
@@ -323,12 +319,13 @@ if (!origArgs.some((a) => PROBE_FLAGS.has(a))) {
       nextArgs = [...origArgs, "--disable-slash-commands"];
     }
   } else if (profile === "devin") {
+    // Only Devin's own acp launch: an ACP session's terminal commands run behind the same wrap.
     const acpIdx = origArgs.indexOf("acp");
-    const before = devinCfg && !hasFlag(origArgs, ["--config"]) ? ["--config", devinCfg] : [];
-    const after = !hasFlag(origArgs, ["--process-model"]) ? ["--process-model", "in-process"] : [];
-    nextArgs = acpIdx >= 0
-      ? [...origArgs.slice(0, acpIdx), ...before, origArgs[acpIdx], ...after, ...origArgs.slice(acpIdx + 1)]
-      : [...before, ...after, ...origArgs];
+    if (acpIdx >= 0) {
+      const before = devinCfg && !hasFlag(origArgs, ["--config"]) ? ["--config", devinCfg] : [];
+      const after = !hasFlag(origArgs, ["--process-model"]) ? ["--process-model", "in-process"] : [];
+      nextArgs = [...origArgs.slice(0, acpIdx), ...before, origArgs[acpIdx], ...after, ...origArgs.slice(acpIdx + 1)];
+    }
   } else if (profile === "claude") {
     if (!hasFlag(origArgs, ["--disable-slash-commands"])) {
       nextArgs = [...origArgs, "--disable-slash-commands"];

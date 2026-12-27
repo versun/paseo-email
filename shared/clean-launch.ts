@@ -188,6 +188,11 @@ export function buildCleanLaunchArgv(options: {
 
   if (profile.id === "devin") {
     const acpIdx = origArgs.indexOf("acp");
+    // Paseo runs an ACP session's terminal commands (bash, git, ...) behind the same wrap, so
+    // anything without the `acp` subcommand is not Devin's own launch and must stay untouched.
+    if (acpIdx < 0) {
+      return { command, args: origArgs, matchedProfile: "devin", appliedFlags: [] };
+    }
     const applied: string[] = [];
     const before: string[] = [];
     const after: string[] = [];
@@ -199,22 +204,14 @@ export function buildCleanLaunchArgv(options: {
       after.push("--process-model", "in-process");
       applied.push("--process-model", "in-process");
     }
-    if (acpIdx >= 0) {
-      const next = [
-        ...origArgs.slice(0, acpIdx),
-        ...before,
-        origArgs[acpIdx]!,
-        ...after,
-        ...origArgs.slice(acpIdx + 1),
-      ];
-      return { command, args: next, matchedProfile: "devin", appliedFlags: applied };
-    }
-    return {
-      command,
-      args: [...before, ...after, ...origArgs],
-      matchedProfile: "devin",
-      appliedFlags: applied,
-    };
+    const next = [
+      ...origArgs.slice(0, acpIdx),
+      ...before,
+      origArgs[acpIdx]!,
+      ...after,
+      ...origArgs.slice(acpIdx + 1),
+    ];
+    return { command, args: next, matchedProfile: "devin", appliedFlags: applied };
   }
 
   // claude
