@@ -627,8 +627,6 @@ const en = {
     cleanLaunchLabel: "Clean CLI Launch (Skip Plugins)",
     cleanLaunchHintFull:
       "Fast clean launch via Paseo launchWrap ({{flags}}); Email tools stay available",
-    cleanLaunchHintPartial:
-      "Best-effort clean launch via Paseo launchWrap ({{flags}}); CLI plugins without a disable flag may still load",
     cleanLaunchHintGeneric:
       "Launches via Paseo launchWrap to skip CLI plugins where supported; passes through unchanged on other providers",
     cleanLaunchHintAuto:
@@ -1349,8 +1347,6 @@ const zhCN: EmailMessages = {
     cleanLaunchLabel: "干净启动 CLI（不加载插件）",
     cleanLaunchHintFull:
       "通过 Paseo launchWrap 完整隔离 CLI 插件以最快速度处理（{{flags}}），仍保留邮件工具",
-    cleanLaunchHintPartial:
-      "通过 Paseo launchWrap 尽力跳过 CLI 插件（{{flags}}）；未提供禁用参数的插件仍可能加载",
     cleanLaunchHintGeneric:
       "通过 Paseo launchWrap 自动识别底层 CLI 并跳过插件；无已知参数时原样透传",
     cleanLaunchHintAuto:

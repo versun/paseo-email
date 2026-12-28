@@ -2501,7 +2501,7 @@ function AutomationRuleEditorView({
     : cleanLaunchProfile?.level === "full"
       ? t("triggers.cleanLaunchHintFull", { flags: cleanLaunchProfile.flagsSummary })
       : cleanLaunchProfile
-        ? t("triggers.cleanLaunchHintPartial", { flags: cleanLaunchProfile.flagsSummary })
+        ? undefined
         : effectiveCleanProvider
           ? t("triggers.cleanLaunchHintGeneric")
           : t("triggers.cleanLaunchHintAuto");
