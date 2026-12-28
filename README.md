@@ -2,7 +2,7 @@
 
 **English** | [中文](README.zh-CN.md)
 
-Cross-platform email client plugin for [Paseo](https://paseo.sh) with IMAP, POP3, and SMTP support, custom sender prefixes, tracker blocking, and offline anti-phishing link checks.
+Cross-platform email client plugin for [Paseo](https://paseo.sh) with IMAP, POP3, and SMTP support, AI automations, on-demand translation, custom sender prefixes, tracker blocking, and offline anti-phishing link checks.
 
 <p align="center">
   <img src="assets/inbox-workspace.png" alt="Email inbox workspace with Archive, Spam, and subscribed IMAP folders, message cards, reordered reading toolbar with Print and Export EML, and privacy status pill" width="100%" />
@@ -29,8 +29,9 @@ paseo plugin add git:versun/paseo-email
 | **Custom sender prefixes** | Send and reply from any `<prefix>@domain` on catch-all or custom-domain SMTP accounts, with recent prefix history and bare-address sending. |
 | **Workspace & layouts** | Thunderbird-inspired Classic (top/bottom) and Vertical (3-column) layouts, Table and Cards message lists, Archive/Spam/subscribed IMAP folders with move & remote Drafts sync, optional Unified Folders, quick filters, and batch actions. |
 | **Reading, print & export** | Sandboxed `HtmlFrame` rendering, plain-text (`TXT`) and raw `EML` source views, `Reply-To` awareness, system print (including Save as PDF and merged batch printing on desktop/web), and single or batch `EML` export. |
-| **Privacy & security** | Independent controls for tracker blocking (pixels, CSS beacons, `ping` attributes), external image blocking, and tracking-link cleaning, plus an Email Privacy Report and offline anti-phishing link confirmation. |
-| **AI email tools** | Built-in `email_*` agent tools and a Composer email attachment source, on by default in `draft_only` mode (background agents off, per-account allowlists, untrusted-content boundaries, and an opt-out switch). |
+| **Privacy & security** | Always-on tracker blocking (pixels, CSS beacons, `ping` attributes) and tracking-link cleaning, remote images hidden unless explicitly loaded, plus an Email Privacy Report and offline anti-phishing link confirmation. |
+| **AI email tools** | Built-in `email_*` agent tools and a Composer email attachment source, enabled by default for foreground agents with granular write-action chips, per-account allowlists, untrusted-content boundaries, and an opt-out switch. |
+| **Automations & translation** | When-If-Then email automation rules with zero-token keyword pre-filters, Safe Triage or full workspace agents, run history, and manual per-message translation through Paseo AI without modifying the original email. |
 | **Shortcuts & sync** | Background polling with native Paseo new-mail notifications, sidebar unread badge, Command Center actions, and `/email [to@example.com]` slash command. |
 | **Local storage** | Credentials encrypted at rest (AES-256-GCM) alongside cached messages and attachments under `~/.paseo/plugin-data/paseo-email/` (`0o600` / `0o700`). |
 

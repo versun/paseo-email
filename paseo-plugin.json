@@ -1,11 +1,11 @@
 {
   "id": "email",
   "name": "Email",
-  "description": "Email client for Paseo with IMAP, POP3, and SMTP support, custom sender prefixes, tracker blocking, and offline anti-phishing checks.",
+  "description": "Email client for Paseo with IMAP, POP3, SMTP, AI automations and translation, custom sender prefixes, tracker blocking, and offline anti-phishing checks.",
   "translations": {
     "zh-CN": {
       "name": "邮件",
-      "description": "Paseo 邮件客户端，支持 IMAP、POP3 与 SMTP 协议、自定义发件前缀、追踪拦截与离线防钓鱼检测。",
+      "description": "Paseo 邮件客户端，支持 IMAP、POP3 与 SMTP、AI 自动化与邮件翻译、自定义发件前缀、追踪拦截与离线防钓鱼检测。",
       "media": [
         "assets/inbox-workspace-zh-CN.png",
         "assets/privacy-inspector-zh-CN.png",
