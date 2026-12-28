@@ -1,6 +1,6 @@
 {
   "name": "paseo-email",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "license": "MIT",
   "type": "module",
   "description": "Email client for Paseo with IMAP, POP3, SMTP, AI automations and translation, custom sender prefixes, tracker blocking, and offline anti-phishing checks.",
