@@ -1,9 +1,9 @@
 {
   "name": "paseo-email",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "MIT",
   "type": "module",
-  "description": "Email client for Paseo with IMAP, POP3, and SMTP support, custom sender prefixes, tracker blocking, and offline anti-phishing checks.",
+  "description": "Email client for Paseo with IMAP, POP3, SMTP, AI automations and translation, custom sender prefixes, tracker blocking, and offline anti-phishing checks.",
   "author": "versun",
   "repository": {
     "type": "git",
@@ -41,7 +41,7 @@
   },
   "dependencies": {
     "imapflow": "2.15.0",
-    "mailparser": "^3.7.2",
+    "mailparser": "^3.15.15",
     "nodemailer": "^10.6.7"
   },
   "devDependencies": {
