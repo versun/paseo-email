@@ -62,6 +62,7 @@ import {
 } from "../shared/settings";
 import {
   buildSafeTriageToolPolicy,
+  buildTriggerToolGuide,
   countActivePermissionChips,
   deriveAiPermissionModeFromActions,
   EMAIL_PERMISSION_CHIPS,
@@ -5757,6 +5758,156 @@ test("Safe Triage trigger passes MCP + Devin ACP toolPolicy and invalidates lega
     assert.ok(updatedRule?.reuseSessionSignature);
     const parsedSig = JSON.parse(updatedRule.reuseSessionSignature);
     assert.equal(parsedSig.toolPolicyVersion, SAFE_TRIAGE_TOOL_POLICY_VERSION);
+
+    engine.dispose();
+  } finally {
+    service.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildTriggerToolGuide inlines concise allowed email_* signatures and Safe Triage rules", () => {
+  const safeTriage = buildTriggerToolGuide({
+    executionMode: "safe_triage",
+    effectiveActions: ["move", "flag"],
+    sessionMode: "fresh",
+  });
+  assert.ok(safeTriage.includes('Paseo MCP server: "paseo"'));
+  assert.ok(safeTriage.includes("Execution mode: Safe Triage."));
+  assert.ok(safeTriage.includes("do NOT call mcp_list_tools"));
+  assert.ok(safeTriage.includes("Permitted email write actions: move, mark_read, star."));
+  assert.ok(
+    safeTriage.includes(
+      '- email_update_messages({ items: [{ accountId, messageId }], folder?: "inbox"|"sent"|"drafts"|"archive"|"spam"|"trash"|"custom", targetMailbox?, read?: boolean, starred?: boolean })',
+    ),
+  );
+  assert.ok(safeTriage.includes("- email_download_attachment({ messageId, attachmentId, accountId? })"));
+  assert.ok(!safeTriage.includes("saveDir?"));
+  assert.ok(!safeTriage.includes("attachmentPaths?"));
+  assert.ok(!safeTriage.includes("email_save_draft"));
+  assert.ok(!safeTriage.includes("email_send"));
+
+  const moveOnly = buildTriggerToolGuide({
+    executionMode: "safe_triage",
+    effectiveActions: ["move"],
+    sessionMode: "fresh",
+  });
+  assert.ok(
+    moveOnly.includes(
+      '- email_update_messages({ items: [{ accountId, messageId }], folder?: "inbox"|"sent"|"drafts"|"archive"|"spam"|"trash"|"custom", targetMailbox? })',
+    ),
+  );
+  assert.ok(!moveOnly.includes("read?: boolean"));
+  assert.ok(!moveOnly.includes("starred?: boolean"));
+
+  const readOnly = buildTriggerToolGuide({
+    executionMode: "safe_triage",
+    effectiveActions: [],
+    sessionMode: "fresh",
+  });
+  assert.ok(readOnly.includes("Permitted email write actions: none (read-only)."));
+  assert.ok(readOnly.includes("- email_get_message("));
+  assert.ok(!readOnly.includes("email_update_messages"));
+
+  const existingSession = buildTriggerToolGuide({
+    executionMode: "safe_triage",
+    effectiveActions: ["move", "save_draft"],
+    sessionMode: "existing_agent",
+  });
+  assert.ok(existingSession.includes("Execution mode: Existing Session (Safe Triage email guards)."));
+  assert.ok(!existingSession.includes("all non-email tools"));
+  assert.ok(existingSession.includes("- email_save_draft("));
+  assert.ok(!existingSession.includes("attachmentPaths?"));
+
+  const fullAgent = buildTriggerToolGuide({
+    executionMode: "full_agent",
+    effectiveActions: ["move", "mark_read", "star", "save_draft", "send", "reply", "forward"],
+    sessionMode: "fresh",
+  });
+  assert.ok(fullAgent.includes("Execution mode: Full Agent."));
+  assert.ok(fullAgent.includes("saveDir?"));
+  assert.ok(fullAgent.includes("attachmentPaths?: string[]"));
+  assert.ok(fullAgent.includes("- email_send("));
+  assert.ok(fullAgent.includes("- email_reply("));
+  assert.ok(fullAgent.includes("- email_forward("));
+});
+
+test("EmailTriggerEngine inlines effective tool reference and Safe Triage guidance into trigger prompt", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-email-trg-toolguide-"));
+  const service = new EmailService({
+    dataDir: dir,
+    imapOps: { updateImapFlags: async () => {} },
+  });
+  try {
+    const { accountId, message } = await seedAccountAndMessage(service, {
+      message: {
+        id: "imap:INBOX:777",
+        subject: "60% off VPN promo",
+        snippet: "Limited time promotional offer.",
+      },
+    });
+    const mock = createMockPaseo();
+    const engine = new EmailTriggerEngine({
+      service,
+      getAiConfig: () => ({
+        aiToolsEnabled: true,
+        aiPermissionMode: "read_only",
+        aiAllowBackgroundAgents: false,
+        aiAllowedAccountIds: [],
+      }),
+      serverPaseo: mock.paseo,
+    });
+    engine.start();
+
+    await engine.saveConfig({
+      defaultProviderModel: "devin/swe-2-1-medium",
+      maxConcurrency: 2,
+      maxPerSyncBatch: 20,
+      defaultTimeoutSeconds: 180,
+    });
+
+    await engine.saveRule({
+      name: "Promo Triage",
+      enabled: true,
+      event: "on_flag_change",
+      includeRemoteSync: false,
+      filter: {
+        accountIds: [],
+        folder: "inbox",
+        flagChange: "starred",
+      },
+      prompt: "Move promotional emails to spam.",
+      executionMode: "safe_triage",
+      allowedActions: ["move", "mark_read"],
+      sessionMode: "fresh",
+      autoArchive: true,
+      stopOnMatch: false,
+      allowCascade: false,
+      notifyPolicy: "silent",
+      timeoutSeconds: 180,
+    });
+
+    await service.updateMessage({ accountId, id: message.id, starred: true });
+    await engine.waitForIdle();
+
+    assert.equal(mock.createdAgents.length, 1);
+    const prompt = (mock.createdAgents[0].options as PaseoAgentCreateOptions).prompt ?? "";
+    const untrustedEndIdx = prompt.indexOf("</untrusted_email_content>");
+    const guideIdx = prompt.indexOf('--- Email Tool Reference (Paseo MCP server: "paseo") ---');
+    const ruleIdx = prompt.indexOf("--- User Rule Instructions ---");
+
+    assert.ok(untrustedEndIdx > 0);
+    assert.ok(guideIdx > untrustedEndIdx, "Tool reference must sit outside untrusted email content");
+    assert.ok(ruleIdx > guideIdx, "User rule instructions must follow tool reference");
+    assert.ok(prompt.includes("Execution mode: Safe Triage."));
+    assert.ok(prompt.includes("Permitted email write actions: move, mark_read."));
+    assert.ok(
+      prompt.includes(
+        '- email_update_messages({ items: [{ accountId, messageId }], folder?: "inbox"|"sent"|"drafts"|"archive"|"spam"|"trash"|"custom", targetMailbox?, read?: boolean })',
+      ),
+    );
+    assert.ok(!prompt.includes("starred?: boolean"), "Disallowed star field must not be advertised");
+    assert.ok(!prompt.includes("email_save_draft"), "Disallowed save_draft tool must not be advertised");
 
     engine.dispose();
   } finally {

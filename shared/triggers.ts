@@ -4,12 +4,14 @@ import type {
   StoredFolder,
   TriggerAction,
   TriggerEventType,
+  TriggerExecutionMode,
   TriggerFilter,
   TriggerFlagChange,
   TriggerKeywordCondition,
   TriggerKeywordLogic,
   TriggerRule,
   TriggerRunRecord,
+  TriggerSessionMode,
 } from "./contracts";
 
 export const TRIGGER_HISTORY_MAX_AGE_DAYS = 30;
@@ -462,6 +464,114 @@ export function buildSafeTriageToolPolicy(
     unmatched: "deny",
     denyMessage: SAFE_TRIAGE_DENY_MESSAGE,
   };
+}
+
+/**
+ * Builds a compact inline reference of allowed `email_*` tools, parameter shapes,
+ * and execution-mode constraints for trigger prompts so agents (especially MCP/ACP
+ * providers whose `appendSystemPrompt` is ignored or whose full `paseo` MCP tool
+ * list overflows) can invoke allowed email tools on the first turn without calling
+ * `mcp_list_tools` or shell commands.
+ */
+export function buildTriggerToolGuide(params: {
+  executionMode: TriggerExecutionMode;
+  effectiveActions: readonly TriggerAction[];
+  sessionMode?: TriggerSessionMode;
+}): string {
+  const { executionMode, effectiveActions, sessionMode } = params;
+  const expanded = expandTriggerActions(effectiveActions);
+  const actionSet = new Set(expanded);
+  const allowedTools = resolveAllowedEmailToolNames(expanded);
+  const isSafeTriage = executionMode === "safe_triage";
+  const isExistingSession = sessionMode === "existing_agent";
+
+  const modeLine =
+    isSafeTriage && !isExistingSession
+      ? `Execution mode: Safe Triage. ONLY the email_* tools below on MCP server "${PASEO_INTERNAL_MCP_SERVER_NAME}" are allowed and preapproved; all non-email tools (shell/execute, file read/write, search, browser, etc.), local file attachments, and custom saveDir are blocked. Call these email_* tools directly — do NOT call mcp_list_tools or shell commands to inspect tool schemas.`
+      : isSafeTriage && isExistingSession
+        ? `Execution mode: Existing Session (Safe Triage email guards). For email actions, call the allowed email_* tools below on MCP server "${PASEO_INTERNAL_MCP_SERVER_NAME}" directly without listing all MCP tools; local file attachments and custom saveDir are blocked for this trigger.`
+        : `Execution mode: Full Agent. Workspace tools are available alongside the allowed email_* tools below on MCP server "${PASEO_INTERNAL_MCP_SERVER_NAME}". Call email_* tools directly using the signatures below instead of listing all MCP tools.`;
+
+  const actionList = expanded.length > 0 ? expanded.join(", ") : "none (read-only)";
+  const deleteNote = actionSet.has("move")
+    ? ' Permanent deletion is disabled — move to folder "trash" to delete safely (use folder "spam" for spam/junk).'
+    : " Permanent deletion is always disabled.";
+
+  const attachmentParam = isSafeTriage ? "" : ", attachmentPaths?: string[]";
+  const toolLines: string[] = [];
+
+  for (const name of allowedTools) {
+    switch (name) {
+      case "email_list_accounts":
+        toolLines.push(
+          "- email_list_accounts({}) — list allowed accounts and subscribed IMAP folders.",
+        );
+        break;
+      case "email_list_messages":
+        toolLines.push(
+          '- email_list_messages({ accountId?, folder?: "all"|"inbox"|"starred"|"sent"|"drafts"|"archive"|"spam"|"trash"|"custom", remoteMailbox?, query?, from?, unreadOnly?, starredOnly?, hasAttachments?, after?, before?, includeTrashSpam?, limit?, offset? })',
+        );
+        break;
+      case "email_get_message":
+        toolLines.push(
+          "- email_get_message({ messageId, accountId?, maxChars?, includePrivacyReport? }) — read full body, headers, and attachment IDs.",
+        );
+        break;
+      case "email_download_attachment":
+        toolLines.push(
+          isSafeTriage
+            ? "- email_download_attachment({ messageId, attachmentId, accountId? }) — save attachment to trigger temp dir."
+            : "- email_download_attachment({ messageId, attachmentId, accountId?, saveDir? }) — save attachment to disk.",
+        );
+        break;
+      case "email_update_messages": {
+        const updateFields: string[] = [];
+        if (actionSet.has("move")) {
+          updateFields.push(
+            'folder?: "inbox"|"sent"|"drafts"|"archive"|"spam"|"trash"|"custom"',
+            "targetMailbox?",
+          );
+        }
+        if (actionSet.has("mark_read")) {
+          updateFields.push("read?: boolean");
+        }
+        if (actionSet.has("star")) {
+          updateFields.push("starred?: boolean");
+        }
+        toolLines.push(
+          `- email_update_messages({ items: [{ accountId, messageId }], ${updateFields.join(", ")} })`,
+        );
+        break;
+      }
+      case "email_save_draft":
+        toolLines.push(
+          `- email_save_draft({ id?, accountId?, fromAddress?, mode?: "new"|"reply"|"reply_all"|"forward", referenceMessageId?, referenceAccountId?, to?: string[], cc?: string[], bcc?: string[], subject?, text?, includeQuote?, includeOriginalAttachments?${attachmentParam} })`,
+        );
+        break;
+      case "email_send":
+        toolLines.push(
+          `- email_send({ accountId?, fromAddress?, draftId?, draftAccountId?, to?: string[], cc?: string[], bcc?: string[], subject?, text?, html?${attachmentParam} })`,
+        );
+        break;
+      case "email_reply":
+        toolLines.push(
+          `- email_reply({ messageId, text, accountId?, referenceAccountId?, replyAll?, html?, fromAddress?, cc?: string[], bcc?: string[], includeQuote?${attachmentParam} })`,
+        );
+        break;
+      case "email_forward":
+        toolLines.push(
+          `- email_forward({ messageId, to: string[], accountId?, referenceAccountId?, cc?: string[], bcc?: string[], note?, includeOriginalAttachments?, fromAddress?${attachmentParam} })`,
+        );
+        break;
+    }
+  }
+
+  return [
+    `--- Email Tool Reference (Paseo MCP server: "${PASEO_INTERNAL_MCP_SERVER_NAME}") ---`,
+    modeLine,
+    `Permitted email write actions: ${actionList}.${deleteNote}`,
+    ...toolLines,
+  ].join("\n");
 }
 
 export interface TriggerMatchEvent {
