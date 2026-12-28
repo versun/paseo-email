@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./server/paseo-types";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { EmailAgentTools } from "./server/agent-tools";
 import { CleanLaunchManager } from "./server/clean-launch";

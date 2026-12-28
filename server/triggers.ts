@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
-import type { PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgentHandle, PaseoApi } from "./paseo-types";
 import type { PluginNotifications } from "@getpaseo/plugin/server";
 import {
   isValidProviderModel,

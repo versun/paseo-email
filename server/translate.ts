@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgentHandle, PaseoApi } from "./paseo-types";
 import {
   MAX_TRANSLATE_CUSTOM_PROMPT_CHARS,
   TRANSLATE_TARGET_LANGUAGES,

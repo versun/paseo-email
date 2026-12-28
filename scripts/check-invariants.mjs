@@ -142,6 +142,7 @@ const LAYER_RULES = [
       { test: (s) => s.startsWith(".") && /(?:^|\/)client(?:\/|$)/.test(s), reason: "server/ must not import client/" },
       { test: (s) => s === "react" || s.startsWith("react/") || s === "react-native" || s.startsWith("react-native/"), reason: "server/ must not import React or React Native" },
       { test: (s) => s.startsWith("@getpaseo/plugin/client") || s.startsWith("@tanstack/"), reason: "server/ must not import client UI modules" },
+      { test: (s) => s === "@getpaseo/client" || s.startsWith("@getpaseo/client/"), reason: "server/ must derive Paseo types from @getpaseo/plugin/server because managed production installs omit devDependencies" },
     ],
   },
 ];
