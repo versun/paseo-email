@@ -66,6 +66,7 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
   const savedTranslatePrompt =
     settings.status === "ready" ? (settings.values.translateCustomPrompt ?? "") : "";
   const [translatePromptDraft, setTranslatePromptDraft] = useState(savedTranslatePrompt);
+  const [showTranslateAdvanced, setShowTranslateAdvanced] = useState(false);
   useEffect(() => {
     setTranslatePromptDraft(savedTranslatePrompt);
   }, [savedTranslatePrompt]);
@@ -271,7 +272,7 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
   const aiAllowedAccountsHint =
     hasStaleEmptyWhitelist && accounts.length === 0
       ? t("settings.aiAllowedAccountsStaleWarning")
-      : t("settings.aiAllowedAccountsHint");
+      : undefined;
 
   const handleSelectAllAiAccounts = () => {
     if (settings.saving || isAllAccountsAllowed) return;
@@ -358,7 +359,6 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
         <SettingsCard>
           <SettingsSelect
             label={t("settings.syncInterval")}
-            hint={t("settings.syncIntervalHint")}
             value={String(syncPreset)}
             options={[
               { label: t("settings.syncAuto5m"), value: "5" },
@@ -372,7 +372,6 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
           {syncPreset > 0 ? (
             <SettingsSwitch
               label={t("settings.notifyNewMail")}
-              hint={t("settings.notifyNewMailHint")}
               value={values.notifyNewMail}
               disabled={settings.saving}
               onValueChange={(next) => {
@@ -383,12 +382,43 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
 
           <SettingsSwitch
             label={t("settings.autoLoadImages")}
-            hint={t("settings.autoLoadImagesHint")}
             value={values.autoLoadImages}
             disabled={settings.saving}
             onValueChange={(next) => {
               if (settings.saving) return;
               void persist({ ...values, autoLoadImages: next });
+            }}
+          />
+
+          <SettingsSelect
+            label={t("settings.layoutMode")}
+            value={values.layoutMode}
+            options={[
+              { label: t("settings.layoutVertical"), value: "vertical" },
+              { label: t("settings.layoutClassic"), value: "classic" },
+            ]}
+            disabled={settings.saving}
+            onValueChange={(next) => {
+              if (settings.saving || (next !== "vertical" && next !== "classic")) return;
+              if (next !== values.layoutMode) {
+                void persist({ ...values, layoutMode: next });
+              }
+            }}
+          />
+
+          <SettingsSelect
+            label={t("settings.messageListStyle")}
+            value={values.messageListStyle}
+            options={[
+              { label: t("settings.listCards"), value: "cards" },
+              { label: t("settings.listTable"), value: "table" },
+            ]}
+            disabled={settings.saving}
+            onValueChange={(next) => {
+              if (settings.saving || (next !== "cards" && next !== "table")) return;
+              if (next !== values.messageListStyle) {
+                void persist({ ...values, messageListStyle: next });
+              }
             }}
           />
         </SettingsCard>
@@ -398,7 +428,6 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
         <SettingsCard>
           <SettingsSwitch
             label={t("settings.aiToolsEnabled")}
-            hint={t("settings.aiToolsEnabledHint")}
             value={values.aiToolsEnabled}
             disabled={settings.saving}
             onValueChange={handleToggleAiEnabled}
@@ -621,118 +650,139 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
           <SettingsCard>
             <SettingsSelect
               label={t("settings.translateTargetLang")}
-              hint={t("settings.translateTargetLangHint")}
               value={values.translateTargetLang}
               options={translateTargetLangOptions}
               disabled={settings.saving}
               onValueChange={handleSelectTranslateTargetLang}
             />
 
-            <SettingsRow
-              label={t("settings.translateModel")}
-              hint={t("settings.translateModelHint")}
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setShowTranslateAdvanced((v) => !v)}
+              style={[
+                styles.advancedToggleRow,
+                { borderTopColor: theme.colors.border },
+              ]}
             >
-              <View style={styles.translationControlCol}>
-                <AgentModelPicker
-                  provider={values.translateProvider}
-                  model={values.translateModel}
-                  thinking={values.translateThinking}
-                  preferFastAuto
-                  disabled={settings.saving}
-                  compact
-                  onChange={handleChangeTranslateModel}
-                  theme={theme}
-                />
-              </View>
-            </SettingsRow>
+              <Icon
+                name={showTranslateAdvanced ? "ChevronDown" : "ChevronRight"}
+                size={14}
+                color={theme.colors.foregroundMuted}
+              />
+              <Text
+                style={{
+                  fontSize: fontSizeSm,
+                  fontWeight: "500",
+                  color: theme.colors.foregroundMuted,
+                }}
+              >
+                {t("settings.translateAdvanced")}
+              </Text>
+            </Pressable>
 
-            <SettingsRow
-              label={t("settings.translateCustomPrompt")}
-              hint={t("settings.translateCustomPromptHint")}
-            >
-              <View style={styles.translationControlCol}>
-                <TextInput
-                  value={translatePromptDraft}
-                  onChangeText={setTranslatePromptDraft}
-                  placeholder={t("settings.translateCustomPromptPlaceholder")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  multiline
-                  numberOfLines={3}
-                  maxLength={MAX_TRANSLATE_CUSTOM_PROMPT_CHARS}
-                  editable={!settings.saving}
-                  textAlignVertical="top"
-                  style={[
-                    styles.promptTextInput,
-                    {
-                      color: theme.colors.foreground,
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                      fontSize: fontSizeSm,
-                      opacity: settings.saving ? 0.6 : 1,
-                    },
-                  ]}
-                />
-                <View style={styles.promptFooterRow}>
-                  <Text
-                    style={{
-                      color: theme.colors.foregroundMuted,
-                      fontSize: Math.max(11, fontSizeSm - 1),
-                    }}
-                  >
-                    {translatePromptDraft.length}/{MAX_TRANSLATE_CUSTOM_PROMPT_CHARS}
-                  </Text>
-                  <View style={styles.promptActionGroup}>
-                    {translatePromptDraft.length > 0 || savedTranslatePrompt.length > 0 ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        disabled={settings.saving}
-                        onPress={handleClearTranslatePrompt}
-                        style={[
-                          styles.retryBtn,
-                          {
-                            backgroundColor: theme.colors.surface0,
-                            borderColor: theme.colors.border,
-                            opacity: settings.saving ? 0.5 : 1,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={{
-                            color: theme.colors.foreground,
-                            fontSize: fontSizeSm,
-                            fontWeight: "500",
-                          }}
-                        >
-                          {t("settings.translateCustomPromptClear")}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={settings.saving || !translatePromptDirty}
-                      onPress={handleSaveTranslatePrompt}
+            {showTranslateAdvanced ? (
+              <>
+                <SettingsRow label={t("settings.translateModel")}>
+                  <View style={styles.translationControlCol}>
+                    <AgentModelPicker
+                      provider={values.translateProvider}
+                      model={values.translateModel}
+                      thinking={values.translateThinking}
+                      preferFastAuto
+                      disabled={settings.saving}
+                      compact
+                      onChange={handleChangeTranslateModel}
+                      theme={theme}
+                    />
+                  </View>
+                </SettingsRow>
+
+                <SettingsRow label={t("settings.translateCustomPrompt")}>
+                  <View style={styles.translationControlCol}>
+                    <TextInput
+                      value={translatePromptDraft}
+                      onChangeText={setTranslatePromptDraft}
+                      placeholder={t("settings.translateCustomPromptPlaceholder")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      multiline
+                      numberOfLines={3}
+                      maxLength={MAX_TRANSLATE_CUSTOM_PROMPT_CHARS}
+                      editable={!settings.saving}
+                      textAlignVertical="top"
                       style={[
-                        styles.promptSaveBtn,
+                        styles.promptTextInput,
                         {
-                          backgroundColor: theme.colors.accent,
-                          opacity: settings.saving || !translatePromptDirty ? 0.45 : 1,
+                          color: theme.colors.foreground,
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                          fontSize: fontSizeSm,
+                          opacity: settings.saving ? 0.6 : 1,
                         },
                       ]}
-                    >
+                    />
+                    <View style={styles.promptFooterRow}>
                       <Text
                         style={{
-                          color: theme.colors.accentForeground,
-                          fontSize: fontSizeSm,
-                          fontWeight: "600",
+                          color: theme.colors.foregroundMuted,
+                          fontSize: Math.max(11, fontSizeSm - 1),
                         }}
                       >
-                        {t("settings.translateCustomPromptSave")}
+                        {translatePromptDraft.length}/{MAX_TRANSLATE_CUSTOM_PROMPT_CHARS}
                       </Text>
-                    </Pressable>
+                      <View style={styles.promptActionGroup}>
+                        {translatePromptDraft.length > 0 || savedTranslatePrompt.length > 0 ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={settings.saving}
+                            onPress={handleClearTranslatePrompt}
+                            style={[
+                              styles.retryBtn,
+                              {
+                                backgroundColor: theme.colors.surface0,
+                                borderColor: theme.colors.border,
+                                opacity: settings.saving ? 0.5 : 1,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={{
+                                color: theme.colors.foreground,
+                                fontSize: fontSizeSm,
+                                fontWeight: "500",
+                              }}
+                            >
+                              {t("settings.translateCustomPromptClear")}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={settings.saving || !translatePromptDirty}
+                          onPress={handleSaveTranslatePrompt}
+                          style={[
+                            styles.promptSaveBtn,
+                            {
+                              backgroundColor: theme.colors.accent,
+                              opacity: settings.saving || !translatePromptDirty ? 0.45 : 1,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={{
+                              color: theme.colors.accentForeground,
+                              fontSize: fontSizeSm,
+                              fontWeight: "600",
+                            }}
+                          >
+                            {t("settings.translateCustomPromptSave")}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
                   </View>
-                </View>
-              </View>
-            </SettingsRow>
+                </SettingsRow>
+              </>
+            ) : null}
           </SettingsCard>
         </SettingsSection>
       ) : null}
@@ -740,7 +790,6 @@ export function EmailSettingsForm({ theme }: EmailSettingsFormProps) {
       <SettingsCard>
         <SettingsAction
           label={t("settings.resetLabel")}
-          hint={t("settings.resetHint")}
           actionLabel={t("settings.resetAction")}
           disabled={settings.saving}
           onPress={() => {
@@ -791,6 +840,14 @@ export function EmailSettingsModal({
 const styles = StyleSheet.create({
   formWrap: {
     gap: 16,
+  },
+  advancedToggleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   stateWrap: {
     paddingVertical: 40,

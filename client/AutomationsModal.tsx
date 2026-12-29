@@ -21,7 +21,6 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, useWindowDimensions, View } from "react-native";
-import { resolveCleanLaunchProfile } from "../shared/clean-launch";
 import {
   clearTriggerRunsRpc,
   deleteTriggerRuleRpc,
@@ -60,6 +59,7 @@ import {
   parseRuleModelSelection,
 } from "../shared/provider-models";
 import {
+  resolveRuleNotifyPolicy,
   TRIGGER_RULE_TEMPLATES,
   type TriggerTemplateId,
 } from "../shared/settings";
@@ -93,8 +93,6 @@ import {
 import { useEmailTranslation } from "./i18n";
 
 export const TRIGGERS_QUERY_KEY = ["email", "triggers"] as const;
-
-const TEMPLATE_VARS_TEXT = "{{subject}}, {{from}}, {{to}}, {{folder}}, {{event}}";
 
 type AutomationTab = "rules" | "runs";
 
@@ -927,20 +925,16 @@ function AutomationsWorkbench({
           ) : null}
 
           <View style={styles.cardHeader}>
-            <View style={{ flex: 1, gap: 2 }}>
-              <Text
-                style={{
-                  color: theme.colors.foreground,
-                  fontSize: fontSizeBase,
-                  fontWeight: "600",
-                }}
-              >
-                {t("triggers.rulesTitle")}
-              </Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                {t("triggers.conventionsHint")}
-              </Text>
-            </View>
+            <Text
+              style={{
+                flex: 1,
+                color: theme.colors.foreground,
+                fontSize: fontSizeBase,
+                fontWeight: "600",
+              }}
+            >
+              {t("triggers.rulesTitle")}
+            </Text>
             <Pressable
               accessibilityRole="button"
               onPress={() => onViewChange({ kind: "editor", mode: "new" })}
@@ -1025,15 +1019,6 @@ function AutomationsWorkbench({
                       <View style={{ flex: 1, gap: 4 }}>
                         <View style={styles.titleLine}>
                           <Text
-                            style={{
-                              color: theme.colors.foregroundMuted,
-                              fontSize: fontSizeSm,
-                              fontWeight: "600",
-                            }}
-                          >
-                            #{index + 1}
-                          </Text>
-                          <Text
                             numberOfLines={1}
                             style={{
                               flex: 1,
@@ -1046,7 +1031,6 @@ function AutomationsWorkbench({
                           </Text>
                           <RuleEnableSwitch
                             accessibilityLabel={`${rule.name}: ${t("triggers.ruleEnabledLabel")}`}
-                            accessibilityHint={t("triggers.ruleEnabledHint")}
                             disabled={toggleRuleMutation.isPending}
                             theme={theme}
                             value={rule.enabled}
@@ -1116,21 +1100,6 @@ function AutomationsWorkbench({
                               </Text>
                             </View>
                           ) : null}
-                          {keywordSummary.conditionCount > 1 && keywordSummary.logic === "any" ? (
-                            <View
-                              style={[
-                                styles.badge,
-                                {
-                                  backgroundColor: theme.colors.surface1,
-                                  borderColor: theme.colors.border,
-                                },
-                              ]}
-                            >
-                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                                {t("triggers.tagKeywordLogicAny")}
-                              </Text>
-                            </View>
-                          ) : null}
                           {rule.executionMode === "full_agent" &&
                           rule.sessionMode !== "existing_agent" ? (
                             <View
@@ -1159,51 +1128,6 @@ function AutomationsWorkbench({
                             >
                               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
                                 {sessionLabel(rule.sessionMode)}
-                              </Text>
-                            </View>
-                          ) : null}
-                          {rule.stopOnMatch ? (
-                            <View
-                              style={[
-                                styles.badge,
-                                {
-                                  backgroundColor: theme.colors.surface1,
-                                  borderColor: theme.colors.border,
-                                },
-                              ]}
-                            >
-                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                                {t("triggers.tagStopOnMatch")}
-                              </Text>
-                            </View>
-                          ) : null}
-                          {rule.allowCascade ? (
-                            <View
-                              style={[
-                                styles.badge,
-                                {
-                                  backgroundColor: theme.colors.surface1,
-                                  borderColor: theme.colors.border,
-                                },
-                              ]}
-                            >
-                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                                {t("triggers.tagCascade")}
-                              </Text>
-                            </View>
-                          ) : null}
-                          {rule.sessionMode === "reuse_own" && rule.reuseAgentId ? (
-                            <View
-                              style={[
-                                styles.badge,
-                                {
-                                  backgroundColor: theme.colors.surface1,
-                                  borderColor: theme.colors.statusSuccess,
-                                },
-                              ]}
-                            >
-                              <Text style={{ color: theme.colors.statusSuccess, fontSize: 11 }}>
-                                {t("triggers.tagActiveSession")}
                               </Text>
                             </View>
                           ) : null}
@@ -1386,14 +1310,14 @@ function AutomationsWorkbench({
               >
                 {t("triggers.runsTitle")} ({runs.length})
               </Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                {data && (data.activeCount > 0 || data.queuedCount > 0)
-                  ? t("triggers.runsActiveBadge", {
-                      active: data.activeCount,
-                      queued: data.queuedCount,
-                    })
-                  : t("triggers.runsSubtitle")}
-              </Text>
+              {data && (data.activeCount > 0 || data.queuedCount > 0) ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  {t("triggers.runsActiveBadge", {
+                    active: data.activeCount,
+                    queued: data.queuedCount,
+                  })}
+                </Text>
+              ) : null}
             </View>
             <View style={styles.headerBtnGroup}>
               <Pressable
@@ -1985,7 +1909,7 @@ function AutomationRuleEditorView({
         event: "on_receive" as TriggerEventType,
         prompt: "",
         allowedActions: globalAllowedActions,
-        notifyPolicy: "on_error" as TriggerNotifyPolicy,
+        notifyPolicy: "on_action" as TriggerNotifyPolicy,
       };
     }
     const tpl = TRIGGER_RULE_TEMPLATES.find((item) => item.id === id);
@@ -1994,7 +1918,7 @@ function AutomationRuleEditorView({
       event: tpl?.event ?? ("on_receive" as TriggerEventType),
       prompt: templatePrompt(id),
       allowedActions: expandTriggerActions(tpl ? tpl.allowedActions : globalAllowedActions),
-      notifyPolicy: tpl?.notifyPolicy ?? ("on_error" as TriggerNotifyPolicy),
+      notifyPolicy: tpl?.notifyPolicy ?? ("on_action" as TriggerNotifyPolicy),
     };
   };
 
@@ -2063,9 +1987,10 @@ function AutomationRuleEditorView({
   const [includeRemoteSync, setIncludeRemoteSync] = useState(
     initialRule?.includeRemoteSync ?? false,
   );
-  const [notifyPolicy, setNotifyPolicy] = useState<TriggerNotifyPolicy>(
-    initialRule?.notifyPolicy ?? seed?.notifyPolicy ?? "on_error",
+  const [notifyEnabled, setNotifyEnabled] = useState<boolean>(
+    (initialRule?.notifyPolicy ?? seed?.notifyPolicy ?? "on_action") !== "silent",
   );
+  const [notifyTouched, setNotifyTouched] = useState(false);
 
   const hasInitialTechOptions = Boolean(
     initialRule &&
@@ -2090,7 +2015,17 @@ function AutomationRuleEditorView({
         hasInitialTechOptions),
   );
 
-  const [showFilters, setShowFilters] = useState(true);
+  const hasInitialFilters = Boolean(
+    initialRule &&
+      (initialRule.filter.accountIds.length > 0 ||
+        Boolean(initialRule.filter.folder) ||
+        (initialRule.event === "on_flag_change" &&
+          initialRule.filter.flagChange &&
+          initialRule.filter.flagChange !== "any") ||
+        resolveTriggerKeywordConditions(initialRule.filter).length > 0),
+  );
+
+  const [showFilters, setShowFilters] = useState(hasInitialFilters);
   const [showAdvanced, setShowAdvanced] = useState(hasInitialAdvanced);
   const [showModelPicker, setShowModelPicker] = useState(false);
   const [showMoreTech, setShowMoreTech] = useState(hasInitialTechOptions);
@@ -2169,7 +2104,8 @@ function AutomationRuleEditorView({
     setEvent(next.event);
     setPrompt(next.prompt);
     setAllowedActions(next.allowedActions);
-    setNotifyPolicy(next.notifyPolicy);
+    setNotifyEnabled(next.notifyPolicy !== "silent");
+    setNotifyTouched(true);
   };
 
   const customMailboxes = useMemo(() => {
@@ -2326,7 +2262,11 @@ function AutomationRuleEditorView({
         : {}),
       stopOnMatch,
       allowCascade,
-      notifyPolicy,
+      notifyPolicy: resolveRuleNotifyPolicy(
+        notifyEnabled,
+        notifyTouched,
+        initialRule?.notifyPolicy,
+      ),
       timeoutSeconds: initialRule?.timeoutSeconds ?? 180,
     });
   };
@@ -2400,10 +2340,8 @@ function AutomationRuleEditorView({
       );
     }
 
-    if (notifyPolicy === "on_action") {
-      parts.push(t("triggers.notifySegAll"));
-    } else if (notifyPolicy === "silent") {
-      parts.push(t("triggers.notifySegSilent"));
+    if (!notifyEnabled) {
+      parts.push(t("triggers.notifyOffSummary"));
     }
 
     if (sessionMode !== "existing_agent" && hasModelOverride) {
@@ -2421,7 +2359,7 @@ function AutomationRuleEditorView({
     executionMode,
     actionsDifferFromGlobal,
     effectiveActions,
-    notifyPolicy,
+    notifyEnabled,
     hasModelOverride,
     techOverrideCount,
     t,
@@ -2482,29 +2420,6 @@ function AutomationRuleEditorView({
     providerCatalog.primaryTarget,
     t,
   ]);
-
-  const notifyPolicyHint =
-    notifyPolicy === "on_action"
-      ? t("triggers.notifyHintAll")
-      : notifyPolicy === "silent"
-        ? t("triggers.notifyHintSilent")
-        : t("triggers.notifyHintError");
-
-  const effectiveCleanProvider =
-    agentProvider.trim() ||
-    normalizeAgentModelFields(globalDefaultProviderModel).provider ||
-    providerCatalog.primaryTarget?.provider ||
-    "";
-  const cleanLaunchProfile = resolveCleanLaunchProfile(effectiveCleanProvider);
-  const cleanLaunchHint = !cleanLaunch
-    ? t("triggers.cleanLaunchHintOff")
-    : cleanLaunchProfile?.level === "full"
-      ? t("triggers.cleanLaunchHintFull", { flags: cleanLaunchProfile.flagsSummary })
-      : cleanLaunchProfile
-        ? undefined
-        : effectiveCleanProvider
-          ? t("triggers.cleanLaunchHintGeneric")
-          : t("triggers.cleanLaunchHintAuto");
 
   const activeKeywordRowCount = keywordRows.filter(
     (row) => row.keywords.length > 0 || row.draft.trim().length > 0,
@@ -2593,39 +2508,8 @@ function AutomationRuleEditorView({
         </View>
       ) : null}
 
-      {/* Step 1: WHEN — Rule identity & trigger event */}
+      {/* Core Rule Setup */}
       <SettingsCard>
-        <View
-          style={[
-            styles.sectionStepHeader,
-            { borderBottomColor: theme.colors.border },
-          ]}
-        >
-          <View
-            style={[
-              styles.stepBadge,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.accent,
-              },
-            ]}
-          >
-            <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "700" }}>
-              {t("triggers.sectionWhenBadge")}
-            </Text>
-          </View>
-          <Text
-            style={{
-              flex: 1,
-              color: theme.colors.foreground,
-              fontSize: fontSizeSm + 1,
-              fontWeight: "600",
-            }}
-          >
-            {t("triggers.sectionWhenTitle")}
-          </Text>
-        </View>
-
         <SettingsRow label={t("triggers.ruleNameLabel")}>
           <TextInput
             value={name}
@@ -2647,13 +2531,14 @@ function AutomationRuleEditorView({
           />
         </SettingsRow>
 
-        <SettingsSwitch
-          label={t("triggers.ruleEnabledLabel")}
-          hint={t("triggers.ruleEnabledHint")}
-          value={enabled}
-          disabled={saving}
-          onValueChange={setEnabled}
-        />
+        {initialRule ? (
+          <SettingsSwitch
+            label={t("triggers.ruleEnabledLabel")}
+            value={enabled}
+            disabled={saving}
+            onValueChange={setEnabled}
+          />
+        ) : null}
 
         <SettingsSelect<TriggerEventType>
           label={t("triggers.eventLabel")}
@@ -2675,6 +2560,29 @@ function AutomationRuleEditorView({
             }
           }}
         />
+
+        <SettingsRow label={t("triggers.promptLabel")}>
+          <TextInput
+            value={prompt}
+            onChangeText={(text) => {
+              setPrompt(text);
+              if (errorText) setErrorText(null);
+            }}
+            multiline
+            numberOfLines={4}
+            placeholder={t("triggers.promptPlaceholder")}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            style={[
+              styles.promptInput,
+              {
+                color: theme.colors.foreground,
+                backgroundColor: theme.colors.surface0,
+                borderColor: theme.colors.border,
+                fontSize: fontSizeSm,
+              },
+            ]}
+          />
+        </SettingsRow>
       </SettingsCard>
 
       {/* Contextual Warnings (surfaced even while Advanced Options remain collapsed) */}
@@ -2806,7 +2714,7 @@ function AutomationRuleEditorView({
         </View>
       ) : null}
 
-      {/* Step 2: IF — Zero-Token Pre-filters & Multi-Keyword Condition Builder */}
+      {/* Optional Filters (Collapsed by default for new rules) */}
       <SettingsCard>
         <Pressable
           accessibilityRole="button"
@@ -2825,19 +2733,6 @@ function AutomationRuleEditorView({
               size={14}
               color={theme.colors.foregroundMuted}
             />
-            <View
-              style={[
-                styles.stepBadge,
-                {
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: theme.colors.accent,
-                },
-              ]}
-            >
-              <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "700" }}>
-                {t("triggers.sectionIfBadge")}
-              </Text>
-            </View>
             <Text
               style={{
                 color: theme.colors.foreground,
@@ -2858,10 +2753,7 @@ function AutomationRuleEditorView({
         {showFilters ? (
           <>
             {allowedAccounts.length > 1 || excludedSelectedAccountIds.length > 0 ? (
-              <SettingsRow
-                label={t("triggers.filterAccountsLabel")}
-                hint={t("triggers.filterAccountsHint")}
-              >
+              <SettingsRow label={t("triggers.filterAccountsLabel")}>
                 <View style={styles.chipWrap}>
                   <Pressable
                     accessibilityRole="button"
@@ -3010,22 +2902,18 @@ function AutomationRuleEditorView({
             {/* Structured Keyword Conditions Builder */}
             <View style={styles.keywordBuilderSection}>
               <View style={styles.keywordBuilderHeader}>
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text
-                    style={{
-                      color: theme.colors.foreground,
-                      fontSize: fontSizeSm + 1,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {t("triggers.filterKeywordsTitle")}
-                  </Text>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                    {t("triggers.filterKeywordsHint")}
-                  </Text>
-                </View>
+                <Text
+                  style={{
+                    flex: 1,
+                    color: theme.colors.foreground,
+                    fontSize: fontSizeSm + 1,
+                    fontWeight: "600",
+                  }}
+                >
+                  {t("triggers.filterKeywordsTitle")}
+                </Text>
 
-                {keywordRows.length > 0 ? (
+                {keywordRows.length > 1 ? (
                   <View
                     style={[
                       styles.logicSegmented,
@@ -3091,11 +2979,7 @@ function AutomationRuleEditorView({
                 ) : null}
               </View>
 
-              {keywordRows.length === 0 ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm }}>
-                  {t("triggers.filterKeywordsEmpty")}
-                </Text>
-              ) : (
+              {keywordRows.length > 0 ? (
                 <View style={styles.conditionRowsList}>
                   {keywordRows.map((row) => {
                     const fieldDropdownKey = `${row.key}:field`;
@@ -3232,7 +3116,7 @@ function AutomationRuleEditorView({
                     );
                   })}
                 </View>
-              )}
+              ) : null}
 
               {keywordRows.length < TRIGGER_MAX_KEYWORD_CONDITIONS ? (
                 <View style={styles.addConditionRow}>
@@ -3285,66 +3169,6 @@ function AutomationRuleEditorView({
             </View>
           </>
         ) : null}
-      </SettingsCard>
-
-      {/* Step 3: THEN — Agent Prompt Instructions */}
-      <SettingsCard>
-        <View
-          style={[
-            styles.sectionStepHeader,
-            { borderBottomColor: theme.colors.border },
-          ]}
-        >
-          <View
-            style={[
-              styles.stepBadge,
-              {
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.accent,
-              },
-            ]}
-          >
-            <Text style={{ color: theme.colors.accent, fontSize: 10, fontWeight: "700" }}>
-              {t("triggers.sectionThenBadge")}
-            </Text>
-          </View>
-          <Text
-            style={{
-              flex: 1,
-              color: theme.colors.foreground,
-              fontSize: fontSizeSm + 1,
-              fontWeight: "600",
-            }}
-          >
-            {t("triggers.sectionThenTitle")}
-          </Text>
-        </View>
-
-        <SettingsRow
-          label={t("triggers.promptLabel")}
-          hint={t("triggers.promptHint", { vars: TEMPLATE_VARS_TEXT })}
-        >
-          <TextInput
-            value={prompt}
-            onChangeText={(text) => {
-              setPrompt(text);
-              if (errorText) setErrorText(null);
-            }}
-            multiline
-            numberOfLines={4}
-            placeholder={t("triggers.promptPlaceholder")}
-            placeholderTextColor={theme.colors.foregroundMuted}
-            style={[
-              styles.promptInput,
-              {
-                color: theme.colors.foreground,
-                backgroundColor: theme.colors.surface0,
-                borderColor: theme.colors.border,
-                fontSize: fontSizeSm,
-              },
-            ]}
-          />
-        </SettingsRow>
       </SettingsCard>
 
         {/* Collapsible Advanced Options (Version A) */}
@@ -3746,7 +3570,6 @@ function AutomationRuleEditorView({
 
                           <SettingsSwitch
                             label={t("triggers.reuseWorkspaceSessionLabel")}
-                            hint={t("triggers.reuseWorkspaceSessionHint")}
                             value={sessionMode === "reuse_own"}
                             onValueChange={(next) =>
                               setSessionMode(next ? "reuse_own" : "fresh")
@@ -3760,10 +3583,7 @@ function AutomationRuleEditorView({
               </SettingsRow>
 
               {/* 2. Allowed Email Actions (5 direct toggle chips) */}
-              <SettingsRow
-                label={t("triggers.allowedActionsLabel")}
-                hint={t("triggers.allowedActionsHint")}
-              >
+              <SettingsRow label={t("triggers.allowedActionsLabel")}>
                 <View style={{ gap: 8 }}>
                   <View style={styles.chipWrap}>
                     {EMAIL_PERMISSION_CHIPS.map((chip) => {
@@ -3872,56 +3692,15 @@ function AutomationRuleEditorView({
                 </View>
               </SettingsRow>
 
-              {/* 3. Notification Policy (3-option segmented bar + dynamic 1-line hint) */}
-              <SettingsRow
+              {/* 3. Notifications (On / Off switch, default On) */}
+              <SettingsSwitch
                 label={t("triggers.notifyPolicyLabel")}
-                hint={notifyPolicyHint}
-              >
-                <View
-                  style={[
-                    styles.segmentedBar,
-                    {
-                      backgroundColor: theme.colors.surface0,
-                      borderColor: theme.colors.border,
-                    },
-                  ]}
-                >
-                  {(
-                    [
-                      { value: "on_action" as const, label: t("triggers.notifySegAll") },
-                      { value: "on_error" as const, label: t("triggers.notifySegError") },
-                      { value: "silent" as const, label: t("triggers.notifySegSilent") },
-                    ] as const
-                  ).map((opt) => {
-                    const active = notifyPolicy === opt.value;
-                    return (
-                      <Pressable
-                        key={opt.value}
-                        accessibilityRole="button"
-                        accessibilityState={{ selected: active }}
-                        onPress={() => setNotifyPolicy(opt.value)}
-                        style={[
-                          styles.segmentedBtn,
-                          active ? { backgroundColor: theme.colors.accent } : null,
-                        ]}
-                      >
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            fontSize: fontSizeSm,
-                            fontWeight: active ? "600" : "500",
-                            color: active
-                              ? theme.colors.accentForeground
-                              : theme.colors.foregroundMuted,
-                          }}
-                        >
-                          {opt.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </SettingsRow>
+                value={notifyEnabled}
+                onValueChange={(next) => {
+                  setNotifyEnabled(next);
+                  setNotifyTouched(true);
+                }}
+              />
 
               {/* 4. AI Model (Single-line summary + Change toggle) */}
               {sessionMode !== "existing_agent" ? (
@@ -4089,14 +3868,12 @@ function AutomationRuleEditorView({
                   <View>
                     <SettingsSwitch
                       label={t("triggers.stopOnMatchLabel")}
-                      hint={t("triggers.stopOnMatchHint")}
                       value={stopOnMatch}
                       onValueChange={setStopOnMatch}
                     />
 
                     <SettingsSwitch
                       label={t("triggers.allowCascadeLabel")}
-                      hint={t("triggers.allowCascadeHint")}
                       value={allowCascade}
                       onValueChange={setAllowCascade}
                     />
@@ -4104,7 +3881,6 @@ function AutomationRuleEditorView({
                     {sessionMode !== "existing_agent" ? (
                       <SettingsSwitch
                         label={t("triggers.cleanLaunchLabel")}
-                        hint={cleanLaunchHint}
                         value={cleanLaunch}
                         onValueChange={setCleanLaunch}
                       />
@@ -4113,7 +3889,6 @@ function AutomationRuleEditorView({
                     {sessionMode === "fresh" ? (
                       <SettingsSwitch
                         label={t("triggers.autoArchiveLabel")}
-                        hint={t("triggers.autoArchiveHint")}
                         value={autoArchive}
                         onValueChange={setAutoArchive}
                       />
@@ -4122,7 +3897,6 @@ function AutomationRuleEditorView({
                     {event === "on_move" || event === "on_flag_change" ? (
                       <SettingsSwitch
                         label={t("triggers.includeRemoteSyncLabel")}
-                        hint={t("triggers.includeRemoteSyncHint")}
                         value={includeRemoteSync}
                         onValueChange={setIncludeRemoteSync}
                       />
@@ -4441,20 +4215,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 6,
     overflow: "hidden",
-  },
-  sectionStepHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-  },
-  stepBadge: {
-    borderWidth: 1,
-    borderRadius: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
   },
   keywordBuilderSection: {
     paddingHorizontal: 14,

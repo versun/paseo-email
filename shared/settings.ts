@@ -76,7 +76,7 @@ export const TRIGGER_RULE_TEMPLATES: readonly TriggerTemplateSpec[] = [
     id: "spam_triage",
     event: "on_receive",
     allowedActions: ["move", "mark_read"],
-    notifyPolicy: "on_error",
+    notifyPolicy: "silent",
   },
   {
     id: "important_alert",
@@ -94,7 +94,7 @@ export const TRIGGER_RULE_TEMPLATES: readonly TriggerTemplateSpec[] = [
     id: "custom",
     event: "on_receive",
     allowedActions: ["move", "mark_read", "star", "save_draft"],
-    notifyPolicy: "on_error",
+    notifyPolicy: "on_action",
   },
 ];
 
@@ -103,6 +103,22 @@ export function defaultActionsForAiMode(
   aiAllowedActions?: readonly TriggerAction[],
 ): TriggerAction[] {
   return resolveGlobalAiAllowedActions(mode, aiAllowedActions);
+}
+
+/**
+ * Maps the 2-state Notifications switch in AutomationsModal back to `TriggerNotifyPolicy`,
+ * preserving legacy `"on_error"` rules when the user edits other fields without touching the switch.
+ */
+export function resolveRuleNotifyPolicy(
+  notifyEnabled: boolean,
+  notifyTouched: boolean,
+  initialNotifyPolicy?: TriggerNotifyPolicy,
+): TriggerNotifyPolicy {
+  if (!notifyEnabled) return "silent";
+  if (!notifyTouched && initialNotifyPolicy === "on_error") {
+    return "on_error";
+  }
+  return "on_action";
 }
 
 /**

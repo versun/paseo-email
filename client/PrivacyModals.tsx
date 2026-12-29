@@ -10,7 +10,6 @@ import {
   type ExternalImageFinding,
   type LinkWarningReason,
   type OutgoingLinkInspection,
-  type PrivacyConfidence,
   type PrivacyFinding,
   type PrivacyModuleCountTone,
   type PrivacyModuleIconTone,
@@ -79,34 +78,6 @@ function getReasonLabel(
       return t("privacy.reasonUnsubscribeTrackingLink");
     case "tracking_query_params":
       return t("privacy.reasonTrackingQueryParams");
-  }
-}
-
-function getConfidenceLabel(
-  t: ReturnType<typeof useEmailTranslation>["t"],
-  confidence: PrivacyConfidence,
-): string {
-  switch (confidence) {
-    case "high":
-      return t("privacy.confidenceHigh");
-    case "medium":
-      return t("privacy.confidenceMedium");
-    case "low":
-      return t("privacy.confidenceLow");
-  }
-}
-
-function getConfidenceColor(
-  confidence: PrivacyConfidence,
-  theme: PluginHostProps["theme"],
-): string {
-  switch (confidence) {
-    case "high":
-      return theme.colors.statusDanger;
-    case "medium":
-      return theme.colors.statusWarning;
-    case "low":
-      return theme.colors.foregroundMuted;
   }
 }
 
@@ -694,7 +665,6 @@ export function PrivacyInspectorModal({
                             const statusColor = item.blocked
                               ? theme.colors.statusSuccess
                               : theme.colors.statusWarning;
-                            const confColor = getConfidenceColor(item.confidence, theme);
                             return (
                               <View
                                 key={`tracker-${item.host}-${item.reasonCode}-${idx}`}
@@ -728,12 +698,6 @@ export function PrivacyInspectorModal({
                                       color={statusColor}
                                       backgroundColor={theme.colors.surface1}
                                     />
-                                    <Chip
-                                      label={getConfidenceLabel(t, item.confidence)}
-                                      color={confColor}
-                                      borderColor={theme.colors.border}
-                                      backgroundColor={theme.colors.surface1}
-                                    />
                                   </View>
                                   <CopyUrlButton
                                     label={t("privacy.copy")}
@@ -751,7 +715,7 @@ export function PrivacyInspectorModal({
                                 </Text>
                                 <Text
                                   selectable
-                                  numberOfLines={2}
+                                  numberOfLines={1}
                                   style={[
                                     styles.urlPreview,
                                     { color: theme.colors.foregroundMuted },
@@ -1153,7 +1117,6 @@ export function PrivacyInspectorModal({
                             }
 
                             const { item } = entry;
-                            const confColor = getConfidenceColor(item.confidence, theme);
                             const paramsRemoved = blockTrackingLinks && item.source === "link";
                             const cleanedCopyTarget =
                               paramsRemoved && item.cleanedUrl ? item.cleanedUrl : null;
@@ -1188,12 +1151,6 @@ export function PrivacyInspectorModal({
                                         backgroundColor={theme.colors.surface1}
                                       />
                                     ) : null}
-                                    <Chip
-                                      label={getConfidenceLabel(t, item.confidence)}
-                                      color={confColor}
-                                      borderColor={theme.colors.border}
-                                      backgroundColor={theme.colors.surface1}
-                                    />
                                   </View>
                                   <CopyUrlButton
                                     label={
@@ -1236,7 +1193,7 @@ export function PrivacyInspectorModal({
                                 ) : null}
                                 <Text
                                   selectable
-                                  numberOfLines={2}
+                                  numberOfLines={1}
                                   style={[
                                     styles.urlPreview,
                                     { color: theme.colors.foregroundMuted },
@@ -1338,28 +1295,6 @@ export function OutgoingLinkConfirmModal({
       <Modal.Content contentContainerStyle={{ padding: compact ? 14 : 18, gap: 12 }}>
         {inspection ? (
           <>
-            {/* Local offline assurance note */}
-            <View
-              style={[
-                styles.offlineStrip,
-                {
-                  backgroundColor: theme.colors.surface1,
-                  borderColor: theme.colors.border,
-                },
-              ]}
-            >
-              <Icon name="ShieldCheck" size={14} color={theme.colors.statusSuccess} />
-              <Text
-                style={{
-                  flex: 1,
-                  fontSize: fontSizeSm - 1,
-                  color: theme.colors.foregroundMuted,
-                }}
-              >
-                {t("privacy.linkOfflineNote")}
-              </Text>
-            </View>
-
             {/* Prominent Destination Domain highlight card */}
             <View
               style={[
@@ -1536,7 +1471,7 @@ export function OutgoingLinkConfirmModal({
             <View style={[styles.footerRow, { borderTopColor: theme.colors.border }]}>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={t("app.cancel")}
+                accessibilityLabel={t("privacy.linkDontOpen")}
                 onPress={onCancel}
                 style={({ pressed }) => [
                   styles.footerPrimaryBtn,
@@ -1553,7 +1488,7 @@ export function OutgoingLinkConfirmModal({
                     color: theme.colors.accentForeground,
                   }}
                 >
-                  {t("app.cancel")}
+                  {t("privacy.linkDontOpen")}
                 </Text>
               </Pressable>
 
@@ -1739,15 +1674,6 @@ const styles = StyleSheet.create({
     alignSelf: "flex-start",
     paddingVertical: 4,
     paddingHorizontal: 2,
-  },
-  offlineStrip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    borderRadius: 5,
-    borderWidth: StyleSheet.hairlineWidth,
   },
   domainCard: {
     paddingHorizontal: 12,

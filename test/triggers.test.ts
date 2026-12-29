@@ -58,6 +58,7 @@ import {
   defaultActionsForAiMode,
   normalizeSyncPreset,
   resolveAiAccessLevel,
+  resolveRuleNotifyPolicy,
   TRIGGER_RULE_TEMPLATES,
 } from "../shared/settings";
 import {
@@ -1620,6 +1621,13 @@ test("simplified settings helpers map legacy polling intervals, unified AI acces
     TRIGGER_RULE_TEMPLATES.map((t) => t.id),
     ["spam_triage", "important_alert", "draft_reply", "custom"],
   );
+  const spamTemplate = TRIGGER_RULE_TEMPLATES.find((t) => t.id === "spam_triage");
+  assert.equal(spamTemplate?.notifyPolicy, "silent");
+  assert.equal(resolveRuleNotifyPolicy(true, false, "on_error"), "on_error");
+  assert.equal(resolveRuleNotifyPolicy(true, true, "on_error"), "on_action");
+  assert.equal(resolveRuleNotifyPolicy(false, true, "on_error"), "silent");
+  assert.equal(resolveRuleNotifyPolicy(false, false, "silent"), "silent");
+  assert.equal(resolveRuleNotifyPolicy(true, false, undefined), "on_action");
 });
 
 test("EmailTriggerEngine auto-resolves Paseo host default provider/model when no model is configured", async () => {
@@ -1716,10 +1724,14 @@ test("Plan C architecture separates simplified 5-item SettingsScreen from dedica
     readFile(join(rootDir, "index.client.tsx"), "utf8"),
   ]);
 
-  // SettingsScreen omits DRY toolbar duplicates, CoC privacy/format knobs, and embedded triggers
+  // SettingsScreen omits embedded triggers and legacy knobs, moves layout controls off the main toolbar, and collapses translation advanced controls
   assert.ok(!settingsSrc.includes("TriggerSettingsSection"));
-  assert.ok(!settingsSrc.includes("layoutMode"));
-  assert.ok(!settingsSrc.includes("messageListStyle"));
+  assert.ok(settingsSrc.includes("layoutMode"));
+  assert.ok(settingsSrc.includes("messageListStyle"));
+  assert.ok(settingsSrc.includes("showTranslateAdvanced"));
+  assert.ok(!emailScreenSrc.includes('name="Rows2"'));
+  assert.ok(!emailScreenSrc.includes('name="Columns3"'));
+  assert.ok(!emailScreenSrc.includes('name="LayoutList"'));
   assert.ok(!settingsSrc.includes("aiAllowBackgroundAgents"));
   assert.ok(!settingsSrc.includes("customInput"));
   assert.ok(settingsSrc.includes("normalizeSyncPreset"));
@@ -4871,13 +4883,34 @@ test("EmailTriggerEngine.saveRule persists normalized keywordConditions and migr
       },
     });
     assert.equal(parsedInput.filter.keywordLogic, "any");
+    assert.equal(parsedInput.notifyPolicy, "on_action");
+    assert.equal(
+      TriggerRuleInputSchema.parse({
+        name: "Legacy Policy Check",
+        event: "on_receive",
+        prompt: "Triage",
+        notifyPolicy: "on_error",
+      }).notifyPolicy,
+      "on_error",
+    );
     assert.equal(normalizeKeywordConditions(parsedInput.filter.keywordConditions ?? []).length, 1);
 
     const rootDir = fileURLToPath(new URL("..", import.meta.url).href);
     const automationsSrc = await readFile(join(rootDir, "client/AutomationsModal.tsx"), "utf8");
-    assert.ok(automationsSrc.includes('t("triggers.sectionWhenBadge")'));
-    assert.ok(automationsSrc.includes('t("triggers.sectionIfBadge")'));
-    assert.ok(automationsSrc.includes('t("triggers.sectionThenBadge")'));
+    assert.ok(automationsSrc.includes('t("triggers.sectionIfTitle")'));
+    assert.ok(automationsSrc.includes("useState(hasInitialFilters)"));
+    assert.ok(
+      automationsSrc.includes('label={t("triggers.notifyPolicyLabel")}') &&
+        automationsSrc.includes("setNotifyEnabled(next);\n                  setNotifyTouched(true);"),
+      "AutomationsModal must render Notifications as a 2-state SettingsSwitch that tracks notifyTouched",
+    );
+    assert.ok(
+      automationsSrc.includes(
+        "notifyPolicy: resolveRuleNotifyPolicy(\n        notifyEnabled,\n        notifyTouched,\n        initialRule?.notifyPolicy,\n      )",
+      ),
+      "AutomationsModal must preserve legacy on_error notifyPolicy when untouched via resolveRuleNotifyPolicy",
+    );
+    assert.ok(!automationsSrc.includes("notifySegError"));
     assert.ok(automationsSrc.includes("function KeywordTokenInput("));
     assert.ok(automationsSrc.includes("summarizeTriggerKeywordFilters(rule.filter)"));
     assert.ok(automationsSrc.includes('t("triggers.tagKeywordsInclude"'));

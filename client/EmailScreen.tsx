@@ -43,7 +43,6 @@ import {
   formatAccountDisplayLabel,
   formatAddressFull,
   formatAddressShort,
-  formatShortDate,
   resolveReplyRecipients,
   resolveSmartReplyFrom,
 } from "../shared/format";
@@ -85,8 +84,6 @@ type OverlayModalKind = "drawer" | "account" | "settings" | "automations" | "com
 type SortField = "date" | "subject" | "correspondent" | "starred" | "unread";
 type SortDir = "asc" | "desc";
 type DisplayPrefPatch = Partial<{
-  layoutMode: LayoutMode;
-  messageListStyle: MessageListStyle;
   unifiedFolders: boolean;
 }>;
 type BatchActionInput =
@@ -249,9 +246,7 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
   const pendingRowKeysRef = useRef<Set<string>>(new Set());
   const [swipedRowKey, setSwipedRowKey] = useState<string | null>(null);
 
-  // Thunderbird layout & view controls
-  const [layoutModeOverride, setLayoutModeOverride] = useState<LayoutMode | null>(null);
-  const [listStyleOverride, setListStyleOverride] = useState<MessageListStyle | null>(null);
+  // Persisted view preference save coordination
   const [prefSaveTick, setPrefSaveTick] = useState(0);
   const pendingPrefPatchRef = useRef<DisplayPrefPatch | null>(null);
   const savingPrefRef = useRef(false);
@@ -259,7 +254,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
   const mountedRef = useRef(true);
   const accountCountRef = useRef(0);
   const [quickFilterOpen, setQuickFilterOpen] = useState(false);
-  const [quickFilterText, setQuickFilterText] = useState("");
   const [filterUnread, setFilterUnread] = useState(false);
   const [filterStarred, setFilterStarred] = useState(false);
   const [filterAttachment, setFilterAttachment] = useState(false);
@@ -272,6 +266,7 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
   // Collapsible folder tree state
   const [unifiedExpanded, setUnifiedExpanded] = useState(true);
   const [collapsedAccountIds, setCollapsedAccountIds] = useState<Record<string, boolean>>({});
+  const [expandedMoreKeys, setExpandedMoreKeys] = useState<Record<string, boolean>>({});
 
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [editingAccount, setEditingAccount] = useState<AccountPublic | null>(null);
@@ -374,11 +369,10 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     [scheduleOverlayOpen],
   );
 
-  const persistedLayoutMode = settings.status === "ready" ? settings.values.layoutMode : null;
-  const persistedListStyle = settings.status === "ready" ? settings.values.messageListStyle : null;
-
-  const layoutMode: LayoutMode = layoutModeOverride ?? persistedLayoutMode ?? "vertical";
-  const listStyle: MessageListStyle = listStyleOverride ?? persistedListStyle ?? "cards";
+  const layoutMode: LayoutMode =
+    settings.status === "ready" ? settings.values.layoutMode : "vertical";
+  const listStyle: MessageListStyle =
+    settings.status === "ready" ? settings.values.messageListStyle : "cards";
 
   useEffect(() => {
     mountedRef.current = true;
@@ -392,35 +386,21 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     (patch: DisplayPrefPatch) => {
       if (settings.status !== "ready") return;
       const nextPatch: DisplayPrefPatch = {};
-      if (patch.layoutMode && patch.layoutMode !== layoutMode) {
-        nextPatch.layoutMode = patch.layoutMode;
-      }
-      if (patch.messageListStyle && patch.messageListStyle !== listStyle) {
-        nextPatch.messageListStyle = patch.messageListStyle;
-      }
       if (
         patch.unifiedFolders !== undefined &&
         patch.unifiedFolders !== unifiedFoldersEnabled
       ) {
         nextPatch.unifiedFolders = patch.unifiedFolders;
       }
-      if (
-        !nextPatch.layoutMode &&
-        !nextPatch.messageListStyle &&
-        nextPatch.unifiedFolders === undefined
-      ) {
+      if (nextPatch.unifiedFolders === undefined) {
         return;
       }
 
-      if (nextPatch.layoutMode) setLayoutModeOverride(nextPatch.layoutMode);
-      if (nextPatch.messageListStyle) setListStyleOverride(nextPatch.messageListStyle);
-      if (nextPatch.unifiedFolders !== undefined) {
-        setUnifiedFoldersOverride(nextPatch.unifiedFolders);
-      }
+      setUnifiedFoldersOverride(nextPatch.unifiedFolders);
       pendingPrefPatchRef.current = { ...pendingPrefPatchRef.current, ...nextPatch };
       setPrefSaveTick((n) => n + 1);
     },
-    [settings.status, layoutMode, listStyle, unifiedFoldersEnabled],
+    [settings.status, unifiedFoldersEnabled],
   );
 
   useEffect(() => {
@@ -429,21 +409,12 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     const awaiting = awaitingSaveRef.current;
     if (awaiting) {
       const valuesMatched =
-        (!awaiting.patch.layoutMode || settings.values.layoutMode === awaiting.patch.layoutMode) &&
-        (!awaiting.patch.messageListStyle ||
-          settings.values.messageListStyle === awaiting.patch.messageListStyle) &&
-        (awaiting.patch.unifiedFolders === undefined ||
-          settings.values.unifiedFolders === awaiting.patch.unifiedFolders);
+        awaiting.patch.unifiedFolders === undefined ||
+        settings.values.unifiedFolders === awaiting.patch.unifiedFolders;
       if (settings.revision === awaiting.revision && !valuesMatched) {
         return;
       }
       awaitingSaveRef.current = null;
-      if (awaiting.patch.layoutMode && !pendingPrefPatchRef.current?.layoutMode) {
-        setLayoutModeOverride((curr) => (curr === awaiting.patch.layoutMode ? null : curr));
-      }
-      if (awaiting.patch.messageListStyle && !pendingPrefPatchRef.current?.messageListStyle) {
-        setListStyleOverride((curr) => (curr === awaiting.patch.messageListStyle ? null : curr));
-      }
       if (
         awaiting.patch.unifiedFolders !== undefined &&
         pendingPrefPatchRef.current?.unifiedFolders === undefined
@@ -460,12 +431,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     pendingPrefPatchRef.current = null;
 
     const effectiveBatch: DisplayPrefPatch = {};
-    if (batch.layoutMode && batch.layoutMode !== settings.values.layoutMode) {
-      effectiveBatch.layoutMode = batch.layoutMode;
-    }
-    if (batch.messageListStyle && batch.messageListStyle !== settings.values.messageListStyle) {
-      effectiveBatch.messageListStyle = batch.messageListStyle;
-    }
     if (
       batch.unifiedFolders !== undefined &&
       batch.unifiedFolders !== settings.values.unifiedFolders
@@ -473,17 +438,7 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
       effectiveBatch.unifiedFolders = batch.unifiedFolders;
     }
 
-    if (
-      !effectiveBatch.layoutMode &&
-      !effectiveBatch.messageListStyle &&
-      effectiveBatch.unifiedFolders === undefined
-    ) {
-      if (batch.layoutMode) {
-        setLayoutModeOverride((curr) => (curr === batch.layoutMode ? null : curr));
-      }
-      if (batch.messageListStyle) {
-        setListStyleOverride((curr) => (curr === batch.messageListStyle ? null : curr));
-      }
+    if (effectiveBatch.unifiedFolders === undefined) {
       if (batch.unifiedFolders !== undefined) {
         setUnifiedFoldersOverride((curr) => (curr === batch.unifiedFolders ? null : curr));
       }
@@ -505,12 +460,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
       if (!mountedRef.current) return;
 
       if (!ok) {
-        if (effectiveBatch.layoutMode && !pendingPrefPatchRef.current?.layoutMode) {
-          setLayoutModeOverride((curr) => (curr === effectiveBatch.layoutMode ? null : curr));
-        }
-        if (effectiveBatch.messageListStyle && !pendingPrefPatchRef.current?.messageListStyle) {
-          setListStyleOverride((curr) => (curr === effectiveBatch.messageListStyle ? null : curr));
-        }
         if (
           effectiveBatch.unifiedFolders !== undefined &&
           pendingPrefPatchRef.current?.unifiedFolders === undefined
@@ -542,27 +491,21 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     }
   }, [persistedUnifiedFolders]);
 
-  useEffect(() => {
-    if (
-      persistedLayoutMode !== null &&
-      !savingPrefRef.current &&
-      !awaitingSaveRef.current &&
-      !pendingPrefPatchRef.current?.layoutMode
-    ) {
-      setLayoutModeOverride(null);
-    }
-  }, [persistedLayoutMode]);
+  const isSecondaryFolder =
+    folder === "archive" || folder === "spam" || folder === "trash";
+  const singleAccountId = accounts.length === 1 ? accounts[0]!.id : null;
+  const activeSecondaryMoreKey = !isSecondaryFolder
+    ? null
+    : showUnifiedFolders && selectedAccountId === null
+      ? "__unified__"
+      : (selectedAccountId ?? singleAccountId);
 
   useEffect(() => {
-    if (
-      persistedListStyle !== null &&
-      !savingPrefRef.current &&
-      !awaitingSaveRef.current &&
-      !pendingPrefPatchRef.current?.messageListStyle
-    ) {
-      setListStyleOverride(null);
-    }
-  }, [persistedListStyle]);
+    if (!activeSecondaryMoreKey) return;
+    setExpandedMoreKeys((prev) =>
+      prev[activeSecondaryMoreKey] ? prev : { ...prev, [activeSecondaryMoreKey]: true },
+    );
+  }, [folder, activeSecondaryMoreKey]);
 
   useEffect(() => {
     const trimmed = searchQuery.trim();
@@ -599,7 +542,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     searchQuery,
     debouncedSearch,
     quickFilterOpen,
-    quickFilterText,
     filterUnread,
     filterStarred,
     filterAttachment,
@@ -1505,8 +1447,7 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     return map;
   }, [accounts]);
 
-  const hasQuickFilter =
-    quickFilterText.trim().length > 0 || filterUnread || filterStarred || filterAttachment;
+  const hasQuickFilter = filterUnread || filterStarred || filterAttachment;
 
   const getCorrespondentText = useCallback(
     (item: MessageSummary): string => {
@@ -1521,26 +1462,12 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
   );
 
   const visibleMessages = useMemo(() => {
-    const q = quickFilterText.trim().toLowerCase();
     let list = rawMessages;
     if (hasQuickFilter) {
       list = rawMessages.filter((msg) => {
         if (filterUnread && msg.read) return false;
         if (filterStarred && !msg.starred) return false;
         if (filterAttachment && !msg.hasAttachments) return false;
-        if (q) {
-          const hay = [
-            msg.subject,
-            msg.snippet,
-            msg.from.name ?? "",
-            msg.from.address,
-            ...(msg.replyTo ?? []).map((r) => `${r.name ?? ""} ${r.address}`),
-            ...msg.to.map((r) => `${r.name ?? ""} ${r.address}`),
-          ]
-            .join(" ")
-            .toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
         return true;
       });
     }
@@ -1575,7 +1502,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
   }, [
     rawMessages,
     hasQuickFilter,
-    quickFilterText,
     filterUnread,
     filterStarred,
     filterAttachment,
@@ -1623,7 +1549,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
   }, []);
 
   const clearQuickFilters = useCallback(() => {
-    setQuickFilterText("");
     setFilterUnread(false);
     setFilterStarred(false);
     setFilterAttachment(false);
@@ -1657,7 +1582,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     visibleMessages,
     messagesQuery.data,
     messagesQuery.isPlaceholderData,
-    quickFilterText,
     filterUnread,
     filterStarred,
     filterAttachment,
@@ -2517,12 +2441,75 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
             </Pressable>
 
             {unifiedExpanded &&
-              (allAccountsSmtpOnly
-                ? FOLDERS.filter((f) => !SMTP_ONLY_HIDDEN_FOLDERS.has(f.id))
-                : FOLDERS
-              ).map((item) =>
-                renderFolderTreeRow(item, null, badgeForFolder(globalCounts, item.id), true, inDrawer),
-              )}
+              (() => {
+                const scopeFolders = allAccountsSmtpOnly
+                  ? FOLDERS.filter((f) => !SMTP_ONLY_HIDDEN_FOLDERS.has(f.id))
+                  : FOLDERS;
+                const primaryFolders = scopeFolders.filter(
+                  (f) => f.id !== "archive" && f.id !== "spam" && f.id !== "trash",
+                );
+                const secondaryFolders = scopeFolders.filter(
+                  (f) => f.id === "archive" || f.id === "spam" || f.id === "trash",
+                );
+                const moreOpen = Boolean(expandedMoreKeys.__unified__);
+                return (
+                  <>
+                    {primaryFolders.map((item) =>
+                      renderFolderTreeRow(
+                        item,
+                        null,
+                        badgeForFolder(globalCounts, item.id),
+                        true,
+                        inDrawer,
+                      ),
+                    )}
+                    {secondaryFolders.length > 0 && (
+                      <>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            setExpandedMoreKeys((prev) => ({
+                              ...prev,
+                              __unified__: !moreOpen,
+                            }))
+                          }
+                          style={[
+                            styles.treeRow,
+                            inDrawer && styles.treeRowDrawer,
+                            styles.treeRowIndented,
+                          ]}
+                        >
+                          <Icon
+                            name={moreOpen ? "ChevronDown" : "ChevronRight"}
+                            size={13}
+                            color={theme.colors.foregroundMuted}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              flex: 1,
+                              fontSize: fontSizeSm,
+                              color: theme.colors.foregroundMuted,
+                            }}
+                          >
+                            {t("app.moreFolders")}
+                          </Text>
+                        </Pressable>
+                        {moreOpen &&
+                          secondaryFolders.map((item) =>
+                            renderFolderTreeRow(
+                              item,
+                              null,
+                              badgeForFolder(globalCounts, item.id),
+                              true,
+                              inDrawer,
+                            ),
+                          )}
+                      </>
+                    )}
+                  </>
+                );
+              })()}
           </View>
         )}
 
@@ -2533,6 +2520,13 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
           const accountFolders = isSmtpOnly
             ? FOLDERS.filter((f) => !SMTP_ONLY_HIDDEN_FOLDERS.has(f.id))
             : FOLDERS;
+          const primaryAccountFolders = accountFolders.filter(
+            (f) => f.id !== "archive" && f.id !== "spam" && f.id !== "trash",
+          );
+          const secondaryAccountFolders = accountFolders.filter(
+            (f) => f.id === "archive" || f.id === "spam" || f.id === "trash",
+          );
+          const moreOpen = Boolean(expandedMoreKeys[acc.id]);
           const subscribedFolders =
             acc.receiveProtocol === "imap" ? (acc.subscribedMailboxes ?? []) : [];
           const accCounts = acc.folderCounts ?? {
@@ -2630,11 +2624,55 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
 
               {!isCollapsed && (
                 <>
-                  {accountFolders.map((item) =>
+                  {primaryAccountFolders.map((item) =>
                     renderFolderTreeRow(item, acc.id, badgeForFolder(accCounts, item.id), true, inDrawer),
                   )}
                   {subscribedFolders.map((sub) =>
                     renderCustomFolderTreeRow(acc.id, sub, acc.customFolderCounts?.[sub.path], inDrawer),
+                  )}
+                  {secondaryAccountFolders.length > 0 && (
+                    <>
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() =>
+                          setExpandedMoreKeys((prev) => ({
+                            ...prev,
+                            [acc.id]: !moreOpen,
+                          }))
+                        }
+                        style={[
+                          styles.treeRow,
+                          inDrawer && styles.treeRowDrawer,
+                          styles.treeRowIndented,
+                        ]}
+                      >
+                        <Icon
+                          name={moreOpen ? "ChevronDown" : "ChevronRight"}
+                          size={13}
+                          color={theme.colors.foregroundMuted}
+                        />
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            flex: 1,
+                            fontSize: fontSizeSm,
+                            color: theme.colors.foregroundMuted,
+                          }}
+                        >
+                          {t("app.moreFolders")}
+                        </Text>
+                      </Pressable>
+                      {moreOpen &&
+                        secondaryAccountFolders.map((item) =>
+                          renderFolderTreeRow(
+                            item,
+                            acc.id,
+                            badgeForFolder(accCounts, item.id),
+                            true,
+                            inDrawer,
+                          ),
+                        )}
+                    </>
                   )}
                 </>
               )}
@@ -2866,26 +2904,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
                   {t("app.addAccount")}
                 </Text>
               </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                onPress={openSettingsModal}
-                style={[
-                  styles.tbBtn,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <Icon name="Settings" size={14} color={theme.colors.foregroundMuted} />
-                <Text
-                  style={{
-                    color: theme.colors.foreground,
-                    fontSize: fontSizeSm + 1,
-                    fontWeight: "500",
-                  }}
-                >
-                  {t("app.settings")}
-                </Text>
-              </Pressable>
             </View>
           </View>
         </View>
@@ -2895,7 +2913,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     const isClassic = !layout.compact && layoutMode === "classic";
     const useTableRows = !layout.compact && listStyle === "table";
     const showCorrespondentCol = isClassic;
-    const displayPrefsReady = settings.status === "ready";
 
     const renderUnifiedToolbar = () => (
       <View
@@ -3004,107 +3021,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
                   <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
                 </Pressable>
               )}
-            </View>
-          </View>
-        )}
-
-        {/* Right view controls & tools */}
-        {!layout.compact && (
-          <View style={styles.toolbarGroup}>
-            {/* Classic vs Vertical layout switcher */}
-            <View
-              style={[
-                styles.segmentedGroup,
-                {
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: theme.colors.border,
-                  opacity: displayPrefsReady ? 1 : 0.5,
-                },
-              ]}
-            >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("app.layoutClassic")}
-                disabled={!displayPrefsReady}
-                onPress={() => persistDisplayPreference({ layoutMode: "classic" })}
-                style={[
-                  styles.segmentIconBtn,
-                  layoutMode === "classic" && { backgroundColor: theme.colors.surface2 },
-                ]}
-              >
-                <Icon
-                  name="Rows2"
-                  size={14}
-                  color={
-                    layoutMode === "classic" ? theme.colors.accent : theme.colors.foregroundMuted
-                  }
-                />
-              </Pressable>
-              <View style={[styles.segDivider, { backgroundColor: theme.colors.border }]} />
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("app.layoutVertical")}
-                disabled={!displayPrefsReady}
-                onPress={() => persistDisplayPreference({ layoutMode: "vertical" })}
-                style={[
-                  styles.segmentIconBtn,
-                  layoutMode === "vertical" && { backgroundColor: theme.colors.surface2 },
-                ]}
-              >
-                <Icon
-                  name="Columns3"
-                  size={14}
-                  color={
-                    layoutMode === "vertical" ? theme.colors.accent : theme.colors.foregroundMuted
-                  }
-                />
-              </Pressable>
-            </View>
-
-            {/* Table vs Cards list style switcher */}
-            <View
-              style={[
-                styles.segmentedGroup,
-                {
-                  backgroundColor: theme.colors.surface0,
-                  borderColor: theme.colors.border,
-                  opacity: displayPrefsReady ? 1 : 0.5,
-                },
-              ]}
-            >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("app.viewTable")}
-                disabled={!displayPrefsReady}
-                onPress={() => persistDisplayPreference({ messageListStyle: "table" })}
-                style={[
-                  styles.segmentIconBtn,
-                  listStyle === "table" && { backgroundColor: theme.colors.surface2 },
-                ]}
-              >
-                <Icon
-                  name="List"
-                  size={14}
-                  color={listStyle === "table" ? theme.colors.accent : theme.colors.foregroundMuted}
-                />
-              </Pressable>
-              <View style={[styles.segDivider, { backgroundColor: theme.colors.border }]} />
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("app.viewCards")}
-                disabled={!displayPrefsReady}
-                onPress={() => persistDisplayPreference({ messageListStyle: "cards" })}
-                style={[
-                  styles.segmentIconBtn,
-                  listStyle === "cards" && { backgroundColor: theme.colors.surface2 },
-                ]}
-              >
-                <Icon
-                  name="LayoutList"
-                  size={14}
-                  color={listStyle === "cards" ? theme.colors.accent : theme.colors.foregroundMuted}
-                />
-              </Pressable>
             </View>
           </View>
         )}
@@ -3474,7 +3390,7 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
             </View>
           )}
 
-          {/* Thunderbird Quick Filter Bar */}
+          {/* Quick Filter Chips (no duplicate search box) */}
           {quickFilterOpen && (
             <View
               style={[
@@ -3482,27 +3398,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
                 { backgroundColor: theme.colors.surface1, borderBottomColor: theme.colors.border },
               ]}
             >
-              <View
-                style={[
-                  styles.quickFilterInputBox,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <Icon name="Filter" size={12} color={theme.colors.foregroundMuted} />
-                <TextInput
-                  value={quickFilterText}
-                  onChangeText={setQuickFilterText}
-                  placeholder={t("app.filterPlaceholder")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  style={[styles.searchInput, { color: theme.colors.foreground, fontSize: fontSizeSm }]}
-                />
-                {quickFilterText.length > 0 && (
-                  <Pressable accessibilityRole="button" onPress={() => setQuickFilterText("")}>
-                    <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
-                  </Pressable>
-                )}
-              </View>
-
               <View style={styles.quickFilterToggles}>
                 <Pressable
                   accessibilityRole="button"
@@ -3853,19 +3748,13 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     };
 
     const renderStatusBar = () => {
-      const lastSyncAt = stateQuery.data?.lastSyncAt;
-      const statusColor = isSyncing
-        ? theme.colors.accent
-        : accountsWithError.length > 0
-          ? theme.colors.statusWarning
-          : theme.colors.statusSuccess;
+      if (!isSyncing && accountsWithError.length === 0) {
+        return null;
+      }
+      const statusColor = isSyncing ? theme.colors.accent : theme.colors.statusWarning;
       const statusText = isSyncing
         ? t("app.syncing")
-        : accountsWithError.length > 0
-          ? `${t("app.syncIssue")}: ${formatAccountDisplayLabel(accountsWithError[0])}`
-          : lastSyncAt
-            ? `${t("app.lastSynced")} ${formatShortDate(lastSyncAt, locale)}`
-            : t("app.onlineReady");
+        : `${t("app.syncIssue")}: ${formatAccountDisplayLabel(accountsWithError[0])}`;
 
       return (
         <View
@@ -3878,21 +3767,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
             <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
             <Text numberOfLines={1} style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
               {statusText}
-            </Text>
-          </View>
-          <View style={styles.statusRight}>
-            {hasQuickFilter && (
-              <Text style={{ fontSize: 11, color: theme.colors.accent, fontWeight: "600" }}>
-                {t("app.statusShown")}: {visibleMessages.length}
-              </Text>
-            )}
-            {folder === "inbox" && !debouncedSearch && (
-              <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                {t("app.statusUnread")}: {activeCounts.inboxUnread}
-              </Text>
-            )}
-            <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-              {t("app.statusTotal")}: {totalInFolder}
             </Text>
           </View>
         </View>
@@ -4293,24 +4167,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
-  segmentedGroup: {
-    flexDirection: "row",
-    alignItems: "center",
-    height: 30,
-    borderRadius: 5,
-    borderWidth: 1,
-    overflow: "hidden",
-  },
-  segmentIconBtn: {
-    width: 30,
-    height: "100%",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  segDivider: {
-    width: StyleSheet.hairlineWidth,
-    height: "100%",
-  },
   onboardingWrap: {
     flex: 1,
     alignItems: "center",
@@ -4429,11 +4285,6 @@ const styles = StyleSheet.create({
     height: 8,
     borderRadius: 2,
   },
-  accountTinyDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 2,
-  },
   listPane: {
     minWidth: 0,
     minHeight: 0,
@@ -4487,17 +4338,6 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     gap: 6,
     borderBottomWidth: StyleSheet.hairlineWidth,
-  },
-  quickFilterInputBox: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 8,
-    height: 26,
-    minWidth: 150,
-    flex: 1,
-    borderRadius: 4,
-    borderWidth: 1,
   },
   quickFilterToggles: {
     flexDirection: "row",
@@ -4637,10 +4477,5 @@ const styles = StyleSheet.create({
     width: 7,
     height: 7,
     borderRadius: 999,
-  },
-  statusRight: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
   },
 });

@@ -385,8 +385,8 @@ export function ComposeModal({
             { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
           ]}
         >
-          {/* From row */}
-          {accounts.length > 0 && (
+          {/* From row (hidden when there is only one standard account) */}
+          {(accounts.length > 1 || canCustomizePrefix) && (
             <>
               <View style={[styles.lineRow, styles.fromRowAlign]}>
                 <Text
@@ -447,18 +447,6 @@ export function ComposeModal({
                           </Pressable>
                         );
                       })}
-                    </View>
-                  ) : !canCustomizePrefix ? (
-                    <View style={styles.fromStatic}>
-                      {currentAccount && (
-                        <View style={[styles.dot, { backgroundColor: currentAccount.color }]} />
-                      )}
-                      <Text
-                        numberOfLines={1}
-                        style={{ fontSize: fontSizeSm, color: theme.colors.foreground }}
-                      >
-                        {currentAccount ? formatAccountEmailLabel(currentAccount.email) : ""}
-                      </Text>
                     </View>
                   ) : null}
 
@@ -914,12 +902,6 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
     borderRadius: 4,
     borderWidth: 1,
-  },
-  fromStatic: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
   },
   dot: {
     width: 7,

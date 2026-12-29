@@ -31,7 +31,6 @@ import {
 } from "../shared/presets";
 import {
   classifyTestFailureTarget,
-  formatServerConfigSummary,
   isPublicProviderSmtpHost,
   resolveProtocolSwitch,
   resolveSmtpConfigForNone,
@@ -96,6 +95,7 @@ export function AccountModal({
   const [remoteMailboxesError, setRemoteMailboxesError] = useState<string | null>(null);
   const [remoteMailboxesLoading, setRemoteMailboxesLoading] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showRemoteFolders, setShowRemoteFolders] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [testStatus, setTestStatus] = useState<{ receiveOk: boolean; smtpOk: boolean } | null>(
     null,
@@ -181,6 +181,11 @@ export function AccountModal({
           nextReceiveUsername.length > 0 ||
           nextSmtpUsername.length > 0,
       );
+      setShowRemoteFolders(
+        editingAccount.receiveProtocol === "imap" &&
+          Array.isArray(editingAccount.subscribedMailboxes) &&
+          editingAccount.subscribedMailboxes.length > 0,
+      );
     } else {
       const initial = findPresetById("qq")!;
       const cfg = resolveConfigFromPreset(initial, "imap");
@@ -199,6 +204,7 @@ export function AccountModal({
       setAllowCustomFromPrefix(false);
       setSubscribedMailboxes([]);
       setShowAdvanced(false);
+      setShowRemoteFolders(false);
     }
   }, [open, editingAccount]);
 
@@ -556,15 +562,6 @@ export function AccountModal({
     !connectMutation.isPending &&
     !removeMutation.isPending;
 
-  const advancedSummary = formatServerConfigSummary({
-    receiveProtocol,
-    smtpHost,
-    smtpPort,
-    allowCustomFromPrefix: effectiveAllowCustomFromPrefix,
-    smtpOnlyLabel: t("account.smtpOnly"),
-    customPrefixLabel: t("account.customPrefixShort"),
-  });
-
   const orphanedSubscribedMailboxes = remoteMailboxes
     ? subscribedMailboxes.filter(
         (sub) =>
@@ -772,31 +769,16 @@ export function AccountModal({
             </View>
 
             <View style={styles.fieldRow}>
-              <View style={styles.labelRow}>
-                <Text
-                  style={[
-                    styles.fieldLabel,
-                    { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
-                  ]}
-                >
-                  {t("account.password")}
-                </Text>
-                {activePreset?.needsAppPassword && (
-                  <View
-                    style={[
-                      styles.badge,
-                      {
-                        backgroundColor: theme.colors.surface2,
-                        borderColor: theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <Text style={{ fontSize: 11, color: theme.colors.accent, fontWeight: "600" }}>
-                      {t("account.appPasswordTag")}
-                    </Text>
-                  </View>
-                )}
-              </View>
+              <Text
+                style={[
+                  styles.fieldLabel,
+                  { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
+                ]}
+              >
+                {activePreset?.needsAppPassword
+                  ? t("account.appPasswordLabel")
+                  : t("account.password")}
+              </Text>
               <TextInput
                 value={password}
                 onChangeText={(val) => {
@@ -806,7 +788,9 @@ export function AccountModal({
                 placeholder={
                   editingAccount
                     ? t("account.passwordKeepPlaceholder")
-                    : t("account.passwordPlaceholder")
+                    : activePreset?.needsAppPassword
+                      ? t("account.appPasswordPlaceholder")
+                      : t("account.passwordPlaceholder")
                 }
                 placeholderTextColor={theme.colors.foregroundMuted}
                 secureTextEntry
@@ -824,31 +808,33 @@ export function AccountModal({
               />
             </View>
 
-            <View style={styles.fieldRow}>
-              <Text
-                style={[
-                  styles.fieldLabel,
-                  { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
-                ]}
-              >
-                {t("account.displayNameOptional")}
-              </Text>
-              <TextInput
-                value={name}
-                onChangeText={setName}
-                placeholder={t("account.displayNamePlaceholder")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[
-                  styles.boxInput,
-                  {
-                    color: theme.colors.foreground,
-                    backgroundColor: theme.colors.surface0,
-                    borderColor: theme.colors.border,
-                    fontSize: fontSizeBase,
-                  },
-                ]}
-              />
-            </View>
+            {(Boolean(editingAccount) || showAdvanced) && (
+              <View style={styles.fieldRow}>
+                <Text
+                  style={[
+                    styles.fieldLabel,
+                    { color: theme.colors.foregroundMuted, fontSize: fontSizeSm },
+                  ]}
+                >
+                  {t("account.displayNameOptional")}
+                </Text>
+                <TextInput
+                  value={name}
+                  onChangeText={setName}
+                  placeholder={t("account.displayNamePlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={[
+                    styles.boxInput,
+                    {
+                      color: theme.colors.foreground,
+                      backgroundColor: theme.colors.surface0,
+                      borderColor: theme.colors.border,
+                      fontSize: fontSizeBase,
+                    },
+                  ]}
+                />
+              </View>
+            )}
           </View>
         </View>
 
@@ -870,19 +856,6 @@ export function AccountModal({
             <Text style={{ fontSize: fontSizeSm, color: theme.colors.foreground, fontWeight: "600" }}>
               {t("account.advanced")}
             </Text>
-            {!showAdvanced && (
-              <Text
-                numberOfLines={1}
-                style={{
-                  fontSize: 11,
-                  color: theme.colors.foregroundMuted,
-                  marginLeft: "auto",
-                  flexShrink: 1,
-                }}
-              >
-                {advancedSummary}
-              </Text>
-            )}
           </Pressable>
 
           {showAdvanced && (
@@ -1211,22 +1184,18 @@ export function AccountModal({
                         ]}
                       >
                         <Icon name="Mail" size={13} color={theme.colors.accent} />
-                        <View style={styles.toggleTextCol}>
-                          <Text
-                            style={{
-                              fontSize: fontSizeSm - 1,
-                              color: theme.colors.foreground,
-                              fontWeight: "600",
-                            }}
-                          >
-                            {previewDomain
-                              ? t("account.customPrefixPreview", { domain: previewDomain })
-                              : t("account.customPrefixEnterDomain")}
-                          </Text>
-                          <Text style={{ fontSize: 11, color: theme.colors.foregroundMuted }}>
-                            {t("account.customPrefixBareNote")}
-                          </Text>
-                        </View>
+                        <Text
+                          style={{
+                            fontSize: fontSizeSm - 1,
+                            color: theme.colors.foreground,
+                            fontWeight: "600",
+                            flex: 1,
+                          }}
+                        >
+                          {previewDomain
+                            ? t("account.customPrefixPreview", { domain: previewDomain })
+                            : t("account.customPrefixEnterDomain")}
+                        </Text>
                       </View>
 
                       {showPublicSmtpWarning && (
@@ -1376,81 +1345,96 @@ export function AccountModal({
           )}
         </View>
 
-        {/* Remote IMAP Folder Subscription */}
-        {receiveProtocol === "imap" && (
+        {/* Remote IMAP Folder Subscription (only when editing an existing IMAP account, collapsible) */}
+        {Boolean(editingAccount) && receiveProtocol === "imap" && (
           <View style={styles.sectionBlock}>
-            <View
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setShowRemoteFolders((v) => !v)}
               style={[
-                styles.panelBox,
+                styles.advancedBar,
                 { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
               ]}
             >
-              <View style={styles.cardHeaderRow}>
-                <View style={styles.cardTitleGroup}>
-                  <Icon name="Folder" size={14} color={theme.colors.accent} />
-                  <Text
-                    style={{
-                      color: theme.colors.foreground,
-                      fontSize: fontSizeSm + 1,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {t("account.remoteFoldersTitle")}
-                  </Text>
-                  {subscribedMailboxes.length > 0 && (
-                    <View
-                      style={[
-                        styles.badge,
-                        { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                      ]}
-                    >
-                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
-                        {t("account.remoteFoldersSelectedCount", { count: subscribedMailboxes.length })}
-                      </Text>
-                    </View>
-                  )}
-                </View>
-
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={
-                    remoteMailboxesLoading ||
-                    receiveHost.trim().length === 0 ||
-                    (!editingAccount && (!password || email.trim().length < 3))
-                  }
-                  onPress={() => {
-                    void fetchRemoteMailboxes();
-                  }}
+              <Icon
+                name={showRemoteFolders ? "ChevronDown" : "ChevronRight"}
+                size={14}
+                color={theme.colors.foregroundMuted}
+              />
+              <Text style={{ fontSize: fontSizeSm, color: theme.colors.foreground, fontWeight: "600" }}>
+                {t("account.remoteFoldersTitle")}
+              </Text>
+              {subscribedMailboxes.length > 0 && (
+                <View
                   style={[
-                    styles.remoteActionBtn,
+                    styles.badge,
                     {
+                      marginLeft: "auto",
                       backgroundColor: theme.colors.surface0,
                       borderColor: theme.colors.border,
-                      opacity:
-                        remoteMailboxesLoading ||
-                        receiveHost.trim().length === 0 ||
-                        (!editingAccount && (!password || email.trim().length < 3))
-                          ? 0.45
-                          : 1,
                     },
                   ]}
                 >
-                  <Icon name="RefreshCw" size={11} color={theme.colors.accent} />
-                  <Text
-                    style={{
-                      color: theme.colors.foreground,
-                      fontSize: fontSizeSm - 1,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {remoteMailboxes ? t("account.remoteFoldersRefresh") : t("account.remoteFoldersLoad")}
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, fontWeight: "600" }}>
+                    {t("account.remoteFoldersSelectedCount", { count: subscribedMailboxes.length })}
                   </Text>
-                </Pressable>
-              </View>
+                </View>
+              )}
+            </Pressable>
 
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm - 1 }}>
-                {t("account.remoteFoldersHint")}
-              </Text>
+            {showRemoteFolders && (
+              <View
+                style={[
+                  styles.panelBox,
+                  { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
+                ]}
+              >
+                <View style={styles.cardHeaderRow}>
+                  <View style={styles.cardTitleGroup}>
+                    <Icon name="Folder" size={14} color={theme.colors.accent} />
+                    <Text
+                      style={{
+                        color: theme.colors.foreground,
+                        fontSize: fontSizeSm,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {t("account.remoteFoldersTitle")}
+                    </Text>
+                  </View>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={
+                      remoteMailboxesLoading || receiveHost.trim().length === 0
+                    }
+                    onPress={() => {
+                      void fetchRemoteMailboxes();
+                    }}
+                    style={[
+                      styles.remoteActionBtn,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                        opacity:
+                          remoteMailboxesLoading || receiveHost.trim().length === 0
+                            ? 0.45
+                            : 1,
+                      },
+                    ]}
+                  >
+                    <Icon name="RefreshCw" size={11} color={theme.colors.accent} />
+                    <Text
+                      style={{
+                        color: theme.colors.foreground,
+                        fontSize: fontSizeSm - 1,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {remoteMailboxes ? t("account.remoteFoldersRefresh") : t("account.remoteFoldersLoad")}
+                    </Text>
+                  </Pressable>
+                </View>
 
               {remoteMailboxesError ? (
                 <View
@@ -1724,11 +1708,7 @@ export function AccountModal({
                     </Pressable>
                   ))}
                 </View>
-              ) : (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm - 1 }}>
-                  {t("account.remoteFoldersLoadPrompt")}
-                </Text>
-              )}
+              ) : null}
 
               {editingAccount &&
               (editingAccount.subscribedMailboxes ?? []).some(
@@ -1752,7 +1732,8 @@ export function AccountModal({
                   </Text>
                 </View>
               ) : null}
-            </View>
+              </View>
+            )}
           </View>
         )}
 
@@ -1929,12 +1910,6 @@ const styles = StyleSheet.create({
   },
   fieldRow: {
     gap: 5,
-  },
-  labelRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
   },
   fieldLabel: {
     fontWeight: "600",

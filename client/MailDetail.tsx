@@ -114,6 +114,7 @@ function HeaderActionButton({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
+      accessibilityState={active !== undefined ? { selected: active } : undefined}
       disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [
@@ -251,7 +252,10 @@ export function MailDetail({
   } | null>(null);
   const [fullEmlMessageKey, setFullEmlMessageKey] = useState<string | null>(null);
   const [confirmDeleteMessageKey, setConfirmDeleteMessageKey] = useState<string | null>(null);
-  const [moveMenuMessageKey, setMoveMenuMessageKey] = useState<string | null>(null);
+  const [actionMenuState, setActionMenuState] = useState<{
+    messageKey: string;
+    moveSubmenuOpen: boolean;
+  } | null>(null);
   const [privacyModalState, setPrivacyModalState] = useState<{
     messageKey: string;
     initialSection?: PrivacySectionKey;
@@ -261,12 +265,12 @@ export function MailDetail({
     inspection: OutgoingLinkInspection;
   } | null>(null);
   const [actionBarWidth, setActionBarWidth] = useState(0);
-  const [moveBtnX, setMoveBtnX] = useState(0);
+  const [moreBtnX, setMoreBtnX] = useState(0);
   const [attachmentsOverride, setAttachmentsOverride] = useState<{
     messageKey: string;
     expanded: boolean;
   } | null>(null);
-  const [recipientsOverride, setRecipientsOverride] = useState<{
+  const [detailsOverride, setDetailsOverride] = useState<{
     messageKey: string;
     expanded: boolean;
   } | null>(null);
@@ -298,9 +302,11 @@ export function MailDetail({
   const hasActionableMoveOptions = (moveOptions ?? []).some((opt) => !opt.isCurrent);
   const loadFullEml = messageKey !== null && fullEmlMessageKey === messageKey;
   const confirmDeleteForever = messageKey !== null && confirmDeleteMessageKey === messageKey;
-  const moveMenuOpen =
-    hasActionableMoveOptions && messageKey !== null && moveMenuMessageKey === messageKey;
-  const anyActionMenuOpen = moveMenuOpen;
+  const moreMenuOpen = messageKey !== null && actionMenuState?.messageKey === messageKey;
+  const moveSubmenuOpen =
+    hasActionableMoveOptions &&
+    moreMenuOpen &&
+    Boolean(actionMenuState?.moveSubmenuOpen);
   const privacyModalOpen =
     messageKey !== null && privacyModalState?.messageKey === messageKey;
   const privacyModalInitialSection = privacyModalOpen
@@ -314,9 +320,9 @@ export function MailDetail({
     messageKey !== null && attachmentsOverride?.messageKey === messageKey
       ? attachmentsOverride.expanded
       : true;
-  const recipientsExpanded =
-    messageKey !== null && recipientsOverride?.messageKey === messageKey
-      ? recipientsOverride.expanded
+  const detailsExpanded =
+    messageKey !== null && detailsOverride?.messageKey === messageKey
+      ? detailsOverride.expanded
       : false;
   const translateAllowed =
     Boolean(message) &&
@@ -339,11 +345,11 @@ export function MailDetail({
   useEffect(() => {
     setFullEmlMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
     setConfirmDeleteMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
-    setMoveMenuMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
+    setActionMenuState((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setPrivacyModalState((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setPendingLinkConfirm((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setAttachmentsOverride((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
-    setRecipientsOverride((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
+    setDetailsOverride((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setTranslateState((prev) => (prev && prev.messageKey !== messageKey ? null : prev));
     setLangPickerMessageKey((prev) => (prev && prev !== messageKey ? null : prev));
   }, [messageKey]);
@@ -427,13 +433,24 @@ export function MailDetail({
     setConfirmDeleteMessageKey(messageKey);
   }, [messageKey]);
 
-  const handleToggleMoveMenu = useCallback(() => {
+  const handleToggleMoreMenu = useCallback(() => {
     if (!messageKey) return;
-    setMoveMenuMessageKey((prev) => (prev === messageKey ? null : messageKey));
+    setActionMenuState((prev) =>
+      prev?.messageKey === messageKey ? null : { messageKey, moveSubmenuOpen: false },
+    );
+  }, [messageKey]);
+
+  const handleToggleMoveSubmenu = useCallback(() => {
+    if (!messageKey) return;
+    setActionMenuState((prev) =>
+      prev?.messageKey === messageKey
+        ? { messageKey, moveSubmenuOpen: !prev.moveSubmenuOpen }
+        : { messageKey, moveSubmenuOpen: true },
+    );
   }, [messageKey]);
 
   const handleCloseActionMenus = useCallback(() => {
-    setMoveMenuMessageKey(null);
+    setActionMenuState(null);
   }, []);
 
   const handleToggleAttachments = useCallback(() => {
@@ -444,9 +461,9 @@ export function MailDetail({
     }));
   }, [messageKey]);
 
-  const handleToggleRecipients = useCallback(() => {
+  const handleToggleDetails = useCallback(() => {
     if (!messageKey) return;
-    setRecipientsOverride((prev) => ({
+    setDetailsOverride((prev) => ({
       messageKey,
       expanded: prev?.messageKey === messageKey ? !prev.expanded : true,
     }));
@@ -462,10 +479,6 @@ export function MailDetail({
 
   const handleOpenPrivacyModalDefault = useCallback(() => {
     handleOpenPrivacyModal(undefined);
-  }, [handleOpenPrivacyModal]);
-
-  const handleOpenPrivacyModalExternal = useCallback(() => {
-    handleOpenPrivacyModal("external");
   }, [handleOpenPrivacyModal]);
 
   const handlePrivacyModalOpenChange = useCallback(
@@ -606,16 +619,16 @@ export function MailDetail({
   });
 
   const handleExportEml = useCallback(() => {
-    setMoveMenuMessageKey(null);
+    handleCloseActionMenus();
     if (!message || exportMutation.isPending) return;
     exportMutation.mutate({
       accountId: message.accountId,
       id: message.id,
     });
-  }, [message, exportMutation]);
+  }, [message, exportMutation, handleCloseActionMenus]);
 
   const handlePrint = useCallback(() => {
-    setMoveMenuMessageKey(null);
+    handleCloseActionMenus();
     if (!message || printMutation.isPending || !canPrint()) return;
     printMutation.mutate({
       detail: message,
@@ -624,7 +637,15 @@ export function MailDetail({
       blockTrackingLinks,
       locale,
     });
-  }, [message, printMutation, allowImages, blockTrackers, blockTrackingLinks, locale]);
+  }, [
+    message,
+    printMutation,
+    allowImages,
+    blockTrackers,
+    blockTrackingLinks,
+    locale,
+    handleCloseActionMenus,
+  ]);
 
   const preparedHtml = useMemo(() => {
     if (!message?.html) return null;
@@ -720,7 +741,7 @@ export function MailDetail({
         label =
           state.count === 1
             ? t("mail.externalHostSingle")
-            : t("mail.externalHosts", { count: state.count });
+            : t("mail.externalHosts");
         break;
       default:
         label =
@@ -973,6 +994,16 @@ export function MailDetail({
   const isArchive = message.folder === "archive";
   const isDraft = message.folder === "drafts";
   const isPermanentDeleteFolder = isTrash || isSpam;
+  const canArchive =
+    !isDraft && !isSmtpOnlyAccount && !isArchive && !isTrash && !isSpam && Boolean(onArchive);
+  const canToggleRead = !isDraft;
+  const canMarkSpam =
+    !isDraft && !isSmtpOnlyAccount && !isSpam && !isTrash && Boolean(onMarkSpam);
+  const canMoveToFolder = !isDraft && Boolean(onMoveToFolder) && hasActionableMoveOptions;
+  const hasMoreActions = canArchive || canToggleRead || canMarkSpam || canMoveToFolder;
+  const effectiveMoreMenuOpen = hasMoreActions && moreMenuOpen;
+  const effectiveMoveSubmenuOpen = effectiveMoreMenuOpen && canMoveToFolder && moveSubmenuOpen;
+  const anyActionMenuOpen = effectiveMoreMenuOpen;
   const builtinMoveOptions = (moveOptions ?? []).filter((opt) => !opt.isCustom);
   const customMoveOptions = (moveOptions ?? []).filter((opt) => opt.isCustom);
   const showActionLabels = !compact;
@@ -983,15 +1014,10 @@ export function MailDetail({
     typeof message.size === "number" && Number.isFinite(message.size) && message.size >= 0
       ? formatFileSize(message.size)
       : "—";
-  const replyToExpandable = Boolean(
-    message.replyTo && (message.replyTo.length > 2 || replyToText.length > 60),
-  );
-  const toExpandable = message.to.length > 2 || toText.length > 60;
-  const ccExpandable = Boolean(message.cc && (message.cc.length > 2 || ccText.length > 60));
 
   return (
     <View style={[styles.root, { backgroundColor: theme.colors.surface0 }]}>
-      {/* Thunderbird Message Header Pane (structured metadata + inline action bar) */}
+      {/* Thunderbird Message Header Pane (inline action bar + compact/expandable metadata) */}
       <View
         style={[
           styles.headerPane,
@@ -1077,162 +1103,14 @@ export function MailDetail({
               </>
             )}
 
-            {!isDraft && !isSmtpOnlyAccount && !isArchive && !isTrash && !isSpam && onArchive && (
+            {translateAllowed && (
               <HeaderActionButton
-                icon="Archive"
-                label={t("mail.archive")}
+                icon="Languages"
+                label={t("mail.translate")}
                 showLabel={showActionLabels}
-                disabled={deleting}
+                active={translateActive}
                 theme={theme}
-                onPress={() => onArchive(message)}
-              />
-            )}
-
-            {!isDraft && onMoveToFolder && hasActionableMoveOptions && (
-              <View
-                onLayout={(e) => setMoveBtnX(e.nativeEvent.layout.x)}
-                style={styles.exportWrap}
-              >
-                <HeaderActionButton
-                  icon="FolderInput"
-                  trailingIcon="ChevronDown"
-                  label={t("mail.moveTo")}
-                  showLabel={showActionLabels}
-                  active={moveMenuOpen}
-                  disabled={deleting}
-                  theme={theme}
-                  onPress={handleToggleMoveMenu}
-                />
-                {moveMenuOpen && (
-                  <View
-                    style={[
-                      styles.exportDropdown,
-                      styles.moveDropdown,
-                      actionBarWidth > 0 && moveBtnX + 210 > actionBarWidth
-                        ? styles.exportDropdownRight
-                        : styles.exportDropdownLeft,
-                      {
-                        backgroundColor: theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                      },
-                    ]}
-                  >
-                    <ScrollView style={styles.moveDropdownScroll}>
-                      {builtinMoveOptions.map((opt) => (
-                        <Pressable
-                          key={`${opt.folder}:${opt.remoteMailbox ?? ""}`}
-                          accessibilityRole="button"
-                          disabled={deleting || opt.isCurrent}
-                          onPress={() => {
-                            if (deleting || opt.isCurrent) return;
-                            setMoveMenuMessageKey(null);
-                            onMoveToFolder(message, {
-                              folder: opt.folder,
-                              remoteMailbox: opt.remoteMailbox,
-                              label: opt.label,
-                            });
-                          }}
-                          style={({ pressed }) => [
-                            styles.exportMenuItem,
-                            pressed && !opt.isCurrent && { backgroundColor: theme.colors.surface2 },
-                            opt.isCurrent && { opacity: 0.5 },
-                          ]}
-                        >
-                          <Icon
-                            name={opt.icon}
-                            size={14}
-                            color={opt.color ?? theme.colors.foregroundMuted}
-                          />
-                          <Text
-                            numberOfLines={1}
-                            style={{
-                              flex: 1,
-                              fontSize: fontSizeSm,
-                              fontWeight: opt.isCurrent ? "600" : "500",
-                              color: theme.colors.foreground,
-                            }}
-                          >
-                            {opt.label}
-                          </Text>
-                          {opt.isCurrent ? (
-                            <Icon name="Check" size={12} color={theme.colors.accent} />
-                          ) : null}
-                        </Pressable>
-                      ))}
-                      {customMoveOptions.length > 0 && (
-                        <>
-                          <View
-                            style={[
-                              styles.exportMenuDivider,
-                              { backgroundColor: theme.colors.border },
-                            ]}
-                          />
-                          <Text
-                            style={[
-                              styles.moveGroupLabel,
-                              { color: theme.colors.foregroundMuted },
-                            ]}
-                          >
-                            {t("mail.subscribedFoldersGroup")}
-                          </Text>
-                          {customMoveOptions.map((opt) => (
-                            <Pressable
-                              key={`custom:${opt.remoteMailbox ?? opt.label}`}
-                              accessibilityRole="button"
-                              disabled={deleting || opt.isCurrent}
-                              onPress={() => {
-                                if (deleting || opt.isCurrent) return;
-                                setMoveMenuMessageKey(null);
-                                onMoveToFolder(message, {
-                                  folder: opt.folder,
-                                  remoteMailbox: opt.remoteMailbox,
-                                  label: opt.label,
-                                });
-                              }}
-                              style={({ pressed }) => [
-                                styles.exportMenuItem,
-                                pressed &&
-                                  !opt.isCurrent && { backgroundColor: theme.colors.surface2 },
-                                opt.isCurrent && { opacity: 0.5 },
-                              ]}
-                            >
-                              <Icon
-                                name={opt.icon}
-                                size={14}
-                                color={opt.color ?? theme.colors.accent}
-                              />
-                              <Text
-                                numberOfLines={1}
-                                style={{
-                                  flex: 1,
-                                  fontSize: fontSizeSm,
-                                  fontWeight: opt.isCurrent ? "600" : "500",
-                                  color: theme.colors.foreground,
-                                }}
-                              >
-                                {opt.label}
-                              </Text>
-                              {opt.isCurrent ? (
-                                <Icon name="Check" size={12} color={theme.colors.accent} />
-                              ) : null}
-                            </Pressable>
-                          ))}
-                        </>
-                      )}
-                    </ScrollView>
-                  </View>
-                )}
-              </View>
-            )}
-
-            {!isDraft && !isSmtpOnlyAccount && !isSpam && !isTrash && onMarkSpam && (
-              <HeaderActionButton
-                icon="ShieldAlert"
-                label={t("mail.markSpam")}
-                showLabel={showActionLabels}
-                disabled={deleting}
-                theme={theme}
-                onPress={() => onMarkSpam(message)}
+                onPress={handleToggleTranslate}
               />
             )}
 
@@ -1244,16 +1122,6 @@ export function MailDetail({
                 disabled={deleting}
                 theme={theme}
                 onPress={() => (isSpam && onNotSpam ? onNotSpam(message) : onRestore(message))}
-              />
-            )}
-
-            {!isDraft && (
-              <HeaderActionButton
-                icon={message.read ? "Mail" : "MailOpen"}
-                label={message.read ? t("mail.markUnread") : t("mail.markRead")}
-                showLabel={showActionLabels}
-                theme={theme}
-                onPress={() => onToggleRead(message)}
               />
             )}
 
@@ -1304,6 +1172,292 @@ export function MailDetail({
                 theme={theme}
                 onPress={() => (isDraft ? onDeleteForever(message) : onMoveTrash(message))}
               />
+            )}
+
+            {hasMoreActions && (
+              <View
+                onLayout={(e) => setMoreBtnX(e.nativeEvent.layout.x)}
+                style={styles.exportWrap}
+              >
+                <HeaderActionButton
+                  icon="MoreHorizontal"
+                  trailingIcon="ChevronDown"
+                  label={t("mail.more")}
+                  showLabel={showActionLabels}
+                  active={effectiveMoreMenuOpen}
+                  disabled={deleting && !canToggleRead}
+                  theme={theme}
+                  onPress={handleToggleMoreMenu}
+                />
+                {effectiveMoreMenuOpen && (
+                  <View
+                    style={[
+                      styles.exportDropdown,
+                      styles.moveDropdown,
+                      actionBarWidth > 0 && moreBtnX + 210 > actionBarWidth
+                        ? styles.exportDropdownRight
+                        : styles.exportDropdownLeft,
+                      {
+                        backgroundColor: theme.colors.surface0,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}
+                  >
+                    <ScrollView style={styles.moveDropdownScroll}>
+                      {canArchive && onArchive && (
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={deleting}
+                          onPress={() => {
+                            if (deleting) return;
+                            handleCloseActionMenus();
+                            onArchive(message);
+                          }}
+                          style={({ pressed }) => [
+                            styles.exportMenuItem,
+                            pressed && { backgroundColor: theme.colors.surface2 },
+                            deleting && { opacity: 0.5 },
+                          ]}
+                        >
+                          <Icon name="Archive" size={14} color={theme.colors.foregroundMuted} />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              flex: 1,
+                              fontSize: fontSizeSm,
+                              fontWeight: "500",
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            {t("mail.archive")}
+                          </Text>
+                        </Pressable>
+                      )}
+
+                      {canToggleRead && (
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => {
+                            handleCloseActionMenus();
+                            onToggleRead(message);
+                          }}
+                          style={({ pressed }) => [
+                            styles.exportMenuItem,
+                            pressed && { backgroundColor: theme.colors.surface2 },
+                          ]}
+                        >
+                          <Icon
+                            name={message.read ? "Mail" : "MailOpen"}
+                            size={14}
+                            color={theme.colors.foregroundMuted}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              flex: 1,
+                              fontSize: fontSizeSm,
+                              fontWeight: "500",
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            {message.read ? t("mail.markUnread") : t("mail.markRead")}
+                          </Text>
+                        </Pressable>
+                      )}
+
+                      {canMarkSpam && onMarkSpam && (
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={deleting}
+                          onPress={() => {
+                            if (deleting) return;
+                            handleCloseActionMenus();
+                            onMarkSpam(message);
+                          }}
+                          style={({ pressed }) => [
+                            styles.exportMenuItem,
+                            pressed && { backgroundColor: theme.colors.surface2 },
+                            deleting && { opacity: 0.5 },
+                          ]}
+                        >
+                          <Icon
+                            name="ShieldAlert"
+                            size={14}
+                            color={theme.colors.foregroundMuted}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              flex: 1,
+                              fontSize: fontSizeSm,
+                              fontWeight: "500",
+                              color: theme.colors.foreground,
+                            }}
+                          >
+                            {t("mail.markSpam")}
+                          </Text>
+                        </Pressable>
+                      )}
+
+                      {canMoveToFolder && onMoveToFolder && (
+                        <>
+                          {(canArchive || canToggleRead || canMarkSpam) && (
+                            <View
+                              style={[
+                                styles.exportMenuDivider,
+                                { backgroundColor: theme.colors.border },
+                              ]}
+                            />
+                          )}
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={deleting}
+                            onPress={handleToggleMoveSubmenu}
+                            style={({ pressed }) => [
+                              styles.exportMenuItem,
+                              pressed && { backgroundColor: theme.colors.surface2 },
+                              deleting && { opacity: 0.5 },
+                            ]}
+                          >
+                            <Icon
+                              name="FolderInput"
+                              size={14}
+                              color={theme.colors.foregroundMuted}
+                            />
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                flex: 1,
+                                fontSize: fontSizeSm,
+                                fontWeight: "500",
+                                color: theme.colors.foreground,
+                              }}
+                            >
+                              {t("mail.moveToFolder")}
+                            </Text>
+                            <Icon
+                              name={effectiveMoveSubmenuOpen ? "ChevronDown" : "ChevronRight"}
+                              size={12}
+                              color={theme.colors.foregroundMuted}
+                            />
+                          </Pressable>
+                          {effectiveMoveSubmenuOpen && (
+                            <>
+                              {builtinMoveOptions.map((opt) => (
+                                <Pressable
+                                  key={`${opt.folder}:${opt.remoteMailbox ?? ""}`}
+                                  accessibilityRole="button"
+                                  disabled={deleting || opt.isCurrent}
+                                  onPress={() => {
+                                    if (deleting || opt.isCurrent) return;
+                                    handleCloseActionMenus();
+                                    onMoveToFolder(message, {
+                                      folder: opt.folder,
+                                      remoteMailbox: opt.remoteMailbox,
+                                      label: opt.label,
+                                    });
+                                  }}
+                                  style={({ pressed }) => [
+                                    styles.exportMenuItem,
+                                    styles.moveSubmenuItem,
+                                    pressed &&
+                                      !opt.isCurrent && { backgroundColor: theme.colors.surface2 },
+                                    opt.isCurrent && { opacity: 0.5 },
+                                  ]}
+                                >
+                                  <Icon
+                                    name={opt.icon}
+                                    size={14}
+                                    color={opt.color ?? theme.colors.foregroundMuted}
+                                  />
+                                  <Text
+                                    numberOfLines={1}
+                                    style={{
+                                      flex: 1,
+                                      fontSize: fontSizeSm,
+                                      fontWeight: opt.isCurrent ? "600" : "500",
+                                      color: theme.colors.foreground,
+                                    }}
+                                  >
+                                    {opt.label}
+                                  </Text>
+                                  {opt.isCurrent ? (
+                                    <Icon name="Check" size={12} color={theme.colors.accent} />
+                                  ) : null}
+                                </Pressable>
+                              ))}
+                              {customMoveOptions.length > 0 && (
+                                <>
+                                  <View
+                                    style={[
+                                      styles.exportMenuDivider,
+                                      { backgroundColor: theme.colors.border },
+                                    ]}
+                                  />
+                                  <Text
+                                    style={[
+                                      styles.moveGroupLabel,
+                                      styles.moveSubmenuLabel,
+                                      { color: theme.colors.foregroundMuted },
+                                    ]}
+                                  >
+                                    {t("mail.subscribedFoldersGroup")}
+                                  </Text>
+                                  {customMoveOptions.map((opt) => (
+                                    <Pressable
+                                      key={`custom:${opt.remoteMailbox ?? opt.label}`}
+                                      accessibilityRole="button"
+                                      disabled={deleting || opt.isCurrent}
+                                      onPress={() => {
+                                        if (deleting || opt.isCurrent) return;
+                                        handleCloseActionMenus();
+                                        onMoveToFolder(message, {
+                                          folder: opt.folder,
+                                          remoteMailbox: opt.remoteMailbox,
+                                          label: opt.label,
+                                        });
+                                      }}
+                                      style={({ pressed }) => [
+                                        styles.exportMenuItem,
+                                        styles.moveSubmenuItem,
+                                        pressed &&
+                                          !opt.isCurrent && {
+                                            backgroundColor: theme.colors.surface2,
+                                          },
+                                        opt.isCurrent && { opacity: 0.5 },
+                                      ]}
+                                    >
+                                      <Icon
+                                        name={opt.icon}
+                                        size={14}
+                                        color={opt.color ?? theme.colors.accent}
+                                      />
+                                      <Text
+                                        numberOfLines={1}
+                                        style={{
+                                          flex: 1,
+                                          fontSize: fontSizeSm,
+                                          fontWeight: opt.isCurrent ? "600" : "500",
+                                          color: theme.colors.foreground,
+                                        }}
+                                      >
+                                        {opt.label}
+                                      </Text>
+                                      {opt.isCurrent ? (
+                                        <Icon name="Check" size={12} color={theme.colors.accent} />
+                                      ) : null}
+                                    </Pressable>
+                                  ))}
+                                </>
+                              )}
+                            </>
+                          )}
+                        </>
+                      )}
+                    </ScrollView>
+                  </View>
+                )}
+              </View>
             )}
 
             <View style={styles.actionBarTrailing}>
@@ -1373,388 +1527,275 @@ export function MailDetail({
             )}
         </View>
 
-        {/* Structured Header Metadata Grid (From / Reply-To / To / Cc / Date / Size) */}
-        <View style={[styles.metaGrid, { borderTopColor: theme.colors.border }]}>
-          <View style={styles.metaRow}>
-            <Text style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
-              {t("mail.from")}
-            </Text>
-            <View style={styles.metaValueRow}>
-              <View
-                style={[
-                  styles.addressChip,
-                  { backgroundColor: theme.colors.surface0, borderColor: theme.colors.border },
-                ]}
-              >
-                <Text
-                  selectable
-                  numberOfLines={1}
-                  style={{
-                    color: theme.colors.foreground,
-                    fontSize: fontSizeSm,
-                    fontWeight: "600",
-                    flexShrink: 1,
-                    minWidth: 0,
-                  }}
-                >
-                  {formatAddressShort(message.from)}
-                </Text>
-                {message.from.address &&
-                  formatAccountEmailLabel(message.from.address).toLowerCase() !==
-                    formatAddressShort(message.from).toLowerCase() && (
-                    <Text
-                      selectable
-                      numberOfLines={1}
-                      style={{
-                        color: theme.colors.foregroundMuted,
-                        fontSize: fontSizeSm - 1,
-                        flexShrink: 1,
-                        minWidth: 0,
-                      }}
-                    >
-                      {`<${formatAccountEmailLabel(message.from.address)}>`}
-                    </Text>
-                  )}
-              </View>
-            </View>
-          </View>
-
-          {message.replyTo && message.replyTo.length > 0 && (
-            <Pressable
-              accessibilityRole={replyToExpandable ? "button" : undefined}
-              disabled={!replyToExpandable}
-              onPress={handleToggleRecipients}
-              style={[styles.metaRow, styles.metaRowTop]}
-            >
-              <Text
-                style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}
-              >
-                {t("mail.replyTo")}
-              </Text>
-              <Text
-                selectable
-                numberOfLines={recipientsExpanded ? undefined : 2}
-                style={{
-                  color: theme.colors.foreground,
-                  fontSize: fontSizeSm,
-                  flex: 1,
-                  minWidth: 0,
-                }}
-              >
-                {replyToText}
-              </Text>
-              {replyToExpandable && (
-                <View style={styles.metaChevron}>
-                  <Icon
-                    name={recipientsExpanded ? "ChevronDown" : "ChevronRight"}
-                    size={13}
-                    color={theme.colors.foregroundMuted}
-                  />
-                </View>
-              )}
-            </Pressable>
-          )}
-
-          {message.to.length > 0 && (
-            <Pressable
-              accessibilityRole={toExpandable ? "button" : undefined}
-              disabled={!toExpandable}
-              onPress={handleToggleRecipients}
-              style={[styles.metaRow, styles.metaRowTop]}
-            >
-              <Text
-                style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}
-              >
-                {t("mail.to")}
-              </Text>
-              <Text
-                selectable
-                numberOfLines={recipientsExpanded ? undefined : 2}
-                style={{
-                  color: theme.colors.foreground,
-                  fontSize: fontSizeSm,
-                  flex: 1,
-                  minWidth: 0,
-                }}
-              >
-                {toText}
-              </Text>
-              {toExpandable && (
-                <View style={styles.metaChevron}>
-                  <Icon
-                    name={recipientsExpanded ? "ChevronDown" : "ChevronRight"}
-                    size={13}
-                    color={theme.colors.foregroundMuted}
-                  />
-                </View>
-              )}
-            </Pressable>
-          )}
-
-          {message.cc && message.cc.length > 0 && (
-            <Pressable
-              accessibilityRole={ccExpandable ? "button" : undefined}
-              disabled={!ccExpandable}
-              onPress={handleToggleRecipients}
-              style={[styles.metaRow, styles.metaRowTop]}
-            >
-              <Text
-                style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}
-              >
-                {t("mail.cc")}
-              </Text>
-              <Text
-                selectable
-                numberOfLines={recipientsExpanded ? undefined : 2}
-                style={{
-                  color: theme.colors.foregroundMuted,
-                  fontSize: fontSizeSm,
-                  flex: 1,
-                  minWidth: 0,
-                }}
-              >
-                {ccText}
-              </Text>
-              {ccExpandable && (
-                <View style={styles.metaChevron}>
-                  <Icon
-                    name={recipientsExpanded ? "ChevronDown" : "ChevronRight"}
-                    size={13}
-                    color={theme.colors.foregroundMuted}
-                  />
-                </View>
-              )}
-            </Pressable>
-          )}
-
-          <View style={styles.metaRow}>
-            <Text
-              style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}
-            >
-              {t("mail.date")}
-            </Text>
+        {/* Compact Single-Line Meta Summary + Left-side Details Toggle + Privacy */}
+        <View style={[styles.compactMetaRow, { borderTopColor: theme.colors.border }]}>
+          <View style={styles.compactMetaLeading}>
             <Text
               selectable
+              numberOfLines={1}
               style={{
                 color: theme.colors.foreground,
                 fontSize: fontSizeSm,
-                flex: 1,
+                fontWeight: "600",
+                flexShrink: 1,
                 minWidth: 0,
               }}
             >
-              {formatFullDate(message.date, locale)}
-            </Text>
-          </View>
-
-          <View style={styles.metaRow}>
-            <Text
-              style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}
-            >
-              {t("mail.size")}
+              {formatAddressShort(message.from)}
             </Text>
             <Text
-              selectable
+              numberOfLines={1}
               style={{
-                color: theme.colors.foreground,
-                fontSize: fontSizeSm,
-                flex: 1,
-                minWidth: 0,
+                color: theme.colors.foregroundMuted,
+                fontSize: fontSizeSm - 1,
               }}
             >
-              {sizeText}
+              · {formatFullDate(message.date, locale)}
             </Text>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("mail.details")}
+              onPress={handleToggleDetails}
+              style={({ pressed }) => [
+                styles.detailsToggleBtn,
+                { opacity: pressed ? 0.65 : 1 },
+              ]}
+            >
+              <Text
+                style={{
+                  fontSize: fontSizeSm - 1,
+                  color: theme.colors.accent,
+                  fontWeight: "500",
+                }}
+              >
+                {t("mail.details")}
+              </Text>
+              <Icon
+                name={detailsExpanded ? "ChevronUp" : "ChevronDown"}
+                size={12}
+                color={theme.colors.accent}
+              />
+            </Pressable>
           </View>
 
-          {/* Mail format switcher at the bottom of meta (right above message body) */}
-          <View style={styles.metaRow}>
-            <Text
-              style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}
-            >
-              {t("mail.format")}
-            </Text>
-            <View style={styles.metaValueRow}>
-              <View
-                style={[
-                  styles.formatSegment,
+          {privacyPillInfo && (
+            <View style={styles.compactMetaTrailing}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("mail.inspectPrivacy")}
+                onPress={handleOpenPrivacyModalDefault}
+                style={({ pressed }) => [
+                  styles.trackerBadge,
                   {
-                    backgroundColor: theme.colors.surface0,
+                    backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
                     borderColor: theme.colors.border,
                   },
                 ]}
               >
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("mail.formatHtml")}
-                  disabled={!hasHtml}
-                  onPress={() => handleSelectFormat("html")}
-                  style={[
-                    styles.formatSegmentBtn,
-                    effectiveFormat === "html" && { backgroundColor: theme.colors.surface2 },
-                    !hasHtml && { opacity: 0.45 },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      fontSize: fontSizeSm - 1,
-                      fontWeight: effectiveFormat === "html" ? "600" : "500",
-                      color:
-                        effectiveFormat === "html"
-                          ? theme.colors.accent
-                          : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {t("mail.formatHtml")}
-                  </Text>
-                </Pressable>
-                <View
-                  style={[styles.formatSegmentDivider, { backgroundColor: theme.colors.border }]}
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("mail.formatTxt")}
-                  onPress={() => handleSelectFormat("txt")}
-                  style={[
-                    styles.formatSegmentBtn,
-                    effectiveFormat === "txt" && { backgroundColor: theme.colors.surface2 },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      fontSize: fontSizeSm - 1,
-                      fontWeight: effectiveFormat === "txt" ? "600" : "500",
-                      color:
-                        effectiveFormat === "txt"
-                          ? theme.colors.accent
-                          : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {t("mail.formatTxt")}
-                  </Text>
-                </Pressable>
-                <View
-                  style={[styles.formatSegmentDivider, { backgroundColor: theme.colors.border }]}
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("mail.formatEml")}
-                  onPress={() => handleSelectFormat("eml")}
-                  style={[
-                    styles.formatSegmentBtn,
-                    effectiveFormat === "eml" && { backgroundColor: theme.colors.surface2 },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      fontSize: fontSizeSm - 1,
-                      fontWeight: effectiveFormat === "eml" ? "600" : "500",
-                      color:
-                        effectiveFormat === "eml"
-                          ? theme.colors.accent
-                          : theme.colors.foregroundMuted,
-                    }}
-                  >
-                    {t("mail.formatEml")}
-                  </Text>
-                </Pressable>
-              </View>
-
-              {translateAllowed && (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("mail.translate")}
-                  accessibilityState={{ selected: translateActive }}
-                  onPress={handleToggleTranslate}
-                  style={({ pressed }) => [
-                    styles.trackerBadge,
-                    {
-                      backgroundColor:
-                        translateActive || pressed ? theme.colors.surface2 : theme.colors.surface0,
-                      borderColor: translateActive ? theme.colors.accent : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Icon
-                    name="Languages"
-                    size={12}
-                    color={translateActive ? theme.colors.accent : theme.colors.foregroundMuted}
+                <Icon name={privacyPillInfo.icon} size={12} color={privacyPillInfo.iconColor} />
+                {privacyPillInfo.showWarningDot ? (
+                  <View
+                    style={[
+                      styles.privacyWarningDot,
+                      { backgroundColor: theme.colors.statusWarning },
+                    ]}
                   />
-                  <Text
-                    style={{
-                      color: translateActive ? theme.colors.accent : theme.colors.foreground,
-                      fontSize: fontSizeSm - 1,
-                      fontWeight: translateActive ? "600" : "500",
-                    }}
-                  >
-                    {t("mail.translate")}
-                  </Text>
-                </Pressable>
-              )}
+                ) : null}
+                <Text
+                  style={{
+                    color: theme.colors.foreground,
+                    fontSize: fontSizeSm - 1,
+                    fontWeight: "500",
+                  }}
+                >
+                  {privacyPillInfo.label}
+                </Text>
+              </Pressable>
+            </View>
+          )}
+        </View>
 
-              {privacyPillInfo && (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={t("mail.inspectPrivacy")}
-                  onPress={handleOpenPrivacyModalDefault}
-                  style={({ pressed }) => [
-                    styles.trackerBadge,
+        {detailsExpanded && (
+          <View style={[styles.metaGrid, { borderTopColor: theme.colors.border }]}>
+            <View style={styles.metaRow}>
+              <Text style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
+                {t("mail.from")}
+              </Text>
+              <Text selectable style={{ color: theme.colors.foreground, fontSize: fontSizeSm, flex: 1 }}>
+                {message.from.name &&
+                message.from.address &&
+                formatAccountEmailLabel(message.from.address).toLowerCase() !==
+                  message.from.name.trim().toLowerCase()
+                  ? `${message.from.name} <${formatAccountEmailLabel(message.from.address)}>`
+                  : formatAccountEmailLabel(message.from.address) || formatAddressFull(message.from)}
+              </Text>
+            </View>
+
+            {message.replyTo && message.replyTo.length > 0 && (
+              <View style={[styles.metaRow, styles.metaRowTop]}>
+                <Text style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
+                  {t("mail.replyTo")}
+                </Text>
+                <Text selectable style={{ color: theme.colors.foreground, fontSize: fontSizeSm, flex: 1 }}>
+                  {replyToText}
+                </Text>
+              </View>
+            )}
+
+            {message.to.length > 0 && (
+              <View style={[styles.metaRow, styles.metaRowTop]}>
+                <Text style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
+                  {t("mail.to")}
+                </Text>
+                <Text selectable style={{ color: theme.colors.foreground, fontSize: fontSizeSm, flex: 1 }}>
+                  {toText}
+                </Text>
+              </View>
+            )}
+
+            {message.cc && message.cc.length > 0 && (
+              <View style={[styles.metaRow, styles.metaRowTop]}>
+                <Text style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
+                  {t("mail.cc")}
+                </Text>
+                <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm, flex: 1 }}>
+                  {ccText}
+                </Text>
+              </View>
+            )}
+
+            <View style={styles.metaRow}>
+              <Text style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
+                {t("mail.size")}
+              </Text>
+              <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: fontSizeSm, flex: 1 }}>
+                {sizeText}
+              </Text>
+            </View>
+
+            {/* Mail format switcher at the bottom of meta details */}
+            <View style={styles.metaRow}>
+              <Text style={[styles.metaLabel, { color: theme.colors.foregroundMuted, fontSize: fontSizeSm }]}>
+                {t("mail.format")}
+              </Text>
+              <View style={styles.metaValueRow}>
+                <View
+                  style={[
+                    styles.formatSegment,
                     {
-                      backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                      backgroundColor: theme.colors.surface0,
                       borderColor: theme.colors.border,
                     },
                   ]}
                 >
-                  <Icon name={privacyPillInfo.icon} size={12} color={privacyPillInfo.iconColor} />
-                  {privacyPillInfo.showWarningDot ? (
-                    <View
-                      style={[
-                        styles.privacyWarningDot,
-                        { backgroundColor: theme.colors.statusWarning },
-                      ]}
-                    />
-                  ) : null}
-                  <Text
-                    style={{
-                      color: theme.colors.foreground,
-                      fontSize: fontSizeSm - 1,
-                      fontWeight: "500",
-                    }}
-                  >
-                    {privacyPillInfo.label}
-                  </Text>
-                  <Icon name="ChevronRight" size={11} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              )}
-
-              {effectiveFormat === "eml" &&
-                rawEmlQuery.data?.available &&
-                rawEmlQuery.data.raw.length > 0 && (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={t("mail.emlCopy")}
-                    onPress={handleCopyEml}
-                    style={({ pressed }) => [
-                      styles.trackerBadge,
-                      {
-                        backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
-                        borderColor: theme.colors.border,
-                      },
+                    accessibilityLabel={t("mail.formatHtml")}
+                    disabled={!hasHtml}
+                    onPress={() => handleSelectFormat("html")}
+                    style={[
+                      styles.formatSegmentBtn,
+                      effectiveFormat === "html" && { backgroundColor: theme.colors.surface2 },
+                      !hasHtml && { opacity: 0.45 },
                     ]}
                   >
-                    <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
                     <Text
                       style={{
-                        color: theme.colors.foreground,
                         fontSize: fontSizeSm - 1,
-                        fontWeight: "500",
+                        fontWeight: effectiveFormat === "html" ? "600" : "500",
+                        color:
+                          effectiveFormat === "html"
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted,
                       }}
                     >
-                      {t("mail.emlCopy")}
+                      {t("mail.formatHtml")}
                     </Text>
                   </Pressable>
-                )}
+                  <View
+                    style={[styles.formatSegmentDivider, { backgroundColor: theme.colors.border }]}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("mail.formatTxt")}
+                    onPress={() => handleSelectFormat("txt")}
+                    style={[
+                      styles.formatSegmentBtn,
+                      effectiveFormat === "txt" && { backgroundColor: theme.colors.surface2 },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        fontSize: fontSizeSm - 1,
+                        fontWeight: effectiveFormat === "txt" ? "600" : "500",
+                        color:
+                          effectiveFormat === "txt"
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {t("mail.formatTxt")}
+                    </Text>
+                  </Pressable>
+                  <View
+                    style={[styles.formatSegmentDivider, { backgroundColor: theme.colors.border }]}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("mail.formatEml")}
+                    onPress={() => handleSelectFormat("eml")}
+                    style={[
+                      styles.formatSegmentBtn,
+                      effectiveFormat === "eml" && { backgroundColor: theme.colors.surface2 },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        fontSize: fontSizeSm - 1,
+                        fontWeight: effectiveFormat === "eml" ? "600" : "500",
+                        color:
+                          effectiveFormat === "eml"
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted,
+                      }}
+                    >
+                      {t("mail.formatEml")}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                {effectiveFormat === "eml" &&
+                  rawEmlQuery.data?.available &&
+                  rawEmlQuery.data.raw.length > 0 && (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={t("mail.emlCopy")}
+                      onPress={handleCopyEml}
+                      style={({ pressed }) => [
+                        styles.trackerBadge,
+                        {
+                          backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                        },
+                      ]}
+                    >
+                      <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
+                      <Text
+                        style={{
+                          color: theme.colors.foreground,
+                          fontSize: fontSizeSm - 1,
+                          fontWeight: "500",
+                        }}
+                      >
+                        {t("mail.emlCopy")}
+                      </Text>
+                    </Pressable>
+                  )}
+              </View>
             </View>
           </View>
-        </View>
+        )}
       </View>
 
       {anyActionMenuOpen && (
@@ -1788,7 +1829,7 @@ export function MailDetail({
             />
             {isTranslating ? (
               <Text style={{ flexShrink: 1, color: theme.colors.foreground, fontSize: fontSizeSm }}>
-                {t("mail.translating", { lang: translateLangLabel })}
+                {t("mail.translating")}
               </Text>
             ) : translateHasError ? (
               <>
@@ -1829,7 +1870,7 @@ export function MailDetail({
                 <Text
                   style={{ flexShrink: 1, color: theme.colors.foreground, fontSize: fontSizeSm }}
                 >
-                  {t("mail.translatedTo", { lang: translateLangLabel })}
+                  {t("mail.translatedTo")}
                 </Text>
                 <Pressable
                   accessibilityRole="button"
@@ -1955,7 +1996,7 @@ export function MailDetail({
             {remoteHostCount === 1
               ? t("mail.remoteBlockedBannerSingleHost")
               : remoteHostCount > 1
-                ? t("mail.remoteBlockedBannerMultiHosts", { count: remoteHostCount })
+                ? t("mail.remoteBlockedBannerMultiHosts")
                 : t("mail.remoteBlockedBanner")}
           </Text>
           <Pressable
@@ -1978,28 +2019,6 @@ export function MailDetail({
               {t("mail.loadImages")}
             </Text>
           </Pressable>
-          {remoteHostCount > 0 && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={t("mail.viewDomains")}
-              hitSlop={6}
-              onPress={handleOpenPrivacyModalExternal}
-              style={({ pressed }) => [
-                styles.remoteImagesLink,
-                { opacity: pressed ? 0.55 : 1 },
-              ]}
-            >
-              <Text
-                style={{
-                  color: theme.colors.foregroundMuted,
-                  fontSize: fontSizeSm,
-                  textDecorationLine: "underline",
-                }}
-              >
-                {t("mail.viewDomains")}
-              </Text>
-            </Pressable>
-          )}
         </View>
       )}
 
@@ -2438,6 +2457,12 @@ const styles = StyleSheet.create({
   moveDropdownScroll: {
     maxHeight: 260,
   },
+  moveSubmenuItem: {
+    paddingLeft: 24,
+  },
+  moveSubmenuLabel: {
+    paddingLeft: 24,
+  },
   moveGroupLabel: {
     fontSize: 10,
     fontWeight: "700",
@@ -2492,6 +2517,36 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
     gap: 4,
   },
+  compactMetaRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    rowGap: 6,
+    columnGap: 10,
+    paddingTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  compactMetaLeading: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  compactMetaTrailing: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 6,
+  },
+  detailsToggleBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    paddingHorizontal: 4,
+    paddingVertical: 2,
+  },
   metaRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -2499,9 +2554,6 @@ const styles = StyleSheet.create({
   },
   metaRowTop: {
     alignItems: "flex-start",
-  },
-  metaChevron: {
-    paddingTop: 2,
   },
   metaLabel: {
     width: 58,
@@ -2515,18 +2567,6 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     gap: 6,
-  },
-  addressChip: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 4,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexShrink: 1,
-    minWidth: 0,
-    maxWidth: "100%",
   },
   remoteBar: {
     flexDirection: "row",

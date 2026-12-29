@@ -2513,23 +2513,43 @@ test("empty CSS url() and image-set() functions do not falsely report images", (
   assert.deepEqual(preparedUnblocked.externalImageOrigins, []);
 });
 
-test("MailDetail places HTML/TXT format switcher at bottom of metaGrid above body", async () => {
+test("MailDetail places Details link on the left of compactMetaRow, keeps HTML/TXT/EML switcher inside metaGrid, and puts Translate in actionBar", async () => {
   const mailDetailPath = fileURLToPath(new URL("../client/MailDetail.tsx", import.meta.url));
-  const source = await readFile(mailDetailPath, "utf8");
+  const i18nPath = fileURLToPath(new URL("../client/i18n.ts", import.meta.url));
+  const [source, i18nSource] = await Promise.all([
+    readFile(mailDetailPath, "utf8"),
+    readFile(i18nPath, "utf8"),
+  ]);
 
   const actionBarIdx = source.indexOf("styles.actionBar");
+  const translateBtnIdx = source.indexOf('icon="Languages"');
+  const compactMetaLeadingIdx = source.indexOf("styles.compactMetaLeading");
+  const detailsBtnIdx = source.indexOf('accessibilityLabel={t("mail.details")}');
+  const detailsIdx = source.indexOf("{detailsExpanded && (");
   const metaGridIdx = source.indexOf("styles.metaGrid");
   const sizeLabelIdx = source.indexOf('t("mail.size")');
   const formatSegmentIdx = source.indexOf("styles.formatSegment");
   const scrollBodyIdx = source.indexOf("styles.scroll");
 
   assert.ok(actionBarIdx > 0);
-  assert.ok(metaGridIdx > actionBarIdx);
+  assert.ok(
+    translateBtnIdx > actionBarIdx && translateBtnIdx < compactMetaLeadingIdx,
+    "Translate button must sit in the actionBar toolbar",
+  );
+  assert.ok(compactMetaLeadingIdx > actionBarIdx);
+  assert.ok(
+    detailsBtnIdx > compactMetaLeadingIdx && detailsBtnIdx < detailsIdx,
+    "Details link must live inside compactMetaLeading on the left side of the meta row",
+  );
+  assert.ok(metaGridIdx > detailsIdx);
   assert.ok(sizeLabelIdx > metaGridIdx);
   assert.ok(
     formatSegmentIdx > sizeLabelIdx && formatSegmentIdx < scrollBodyIdx,
-    "HTML/TXT format switcher should sit at the bottom of metaGrid, right above the email body",
+    "HTML/TXT/EML format switcher must sit at the bottom of metaGrid inside Details, right above the email body",
   );
+  assert.equal(i18nSource.match(/formatHtml: "HTML"/g)?.length, 2);
+  assert.equal(i18nSource.match(/formatTxt: "TXT"/g)?.length, 2);
+  assert.equal(i18nSource.match(/formatEml: "EML"/g)?.length, 2);
 });
 
 test("pickNextMessageAfterDelete selects next message, falls back to previous, skips drafts and excluded keys, and isolates accounts", () => {
@@ -3191,7 +3211,7 @@ test("Email settings and compact accounts drawer use host Modal and the toolbar 
   assert.ok(!indexSource.includes('id: "settings"'));
   assert.ok(indexSource.includes('params: { settings: "1", nonce: String(Date.now()) }'));
   assert.ok(i18nSource.includes('folderPaneTitle: "Accounts"'));
-  assert.ok(i18nSource.includes('folderPaneTitle: "账户"'));
+  assert.ok(i18nSource.includes('folderPaneTitle: "账号"'));
 
   // Compact MailDetail loading, error, and empty fallback states must all keep the back bar accessible
   const compactBackBarStart = mailDetailSource.indexOf("const compactBackBar =");
@@ -3891,7 +3911,7 @@ test("toolbar print and EML export controls are wired across detail, batch pane,
   assert.ok(webSource.includes("export async function printHtmlDocument("));
   assert.ok(webSource.includes('sandbox", "allow-same-origin allow-modals"'));
 
-  // MailDetail standalone Print (gated by canPrint) + Export EML buttons
+  // MailDetail standalone Print (gated by canPrint) + Export buttons
   assert.ok(mailDetailSource.includes("useRpc(exportMessageRpc)"));
   assert.ok(mailDetailSource.includes("canPrint()"));
   assert.ok(mailDetailSource.includes('icon="Printer"'));
@@ -3901,7 +3921,7 @@ test("toolbar print and EML export controls are wired across detail, batch pane,
   assert.ok(mailDetailSource.includes("documentTitle: title"));
   assert.ok(mailDetailSource.includes("handleExportEml"));
 
-  // SelectedMessagesPane standalone Print + Export EML buttons & EmailScreen batch wiring
+  // SelectedMessagesPane standalone Print + Export buttons & EmailScreen batch wiring
   assert.ok(selectedPaneSource.includes("canPrint() && onBatchPrint"));
   assert.ok(selectedPaneSource.includes("onBatchExportEml()"));
   assert.ok(emailScreenSource.includes("useRpc(exportMessageRpc)"));
@@ -3911,9 +3931,9 @@ test("toolbar print and EML export controls are wired across detail, batch pane,
 
   // English & Chinese translations
   assert.ok(i18nSource.includes('print: "Print"'));
-  assert.ok(i18nSource.includes('exportEml: "Export EML"'));
+  assert.ok(i18nSource.includes('exportEml: "Export"'));
   assert.ok(i18nSource.includes('print: "打印"'));
-  assert.ok(i18nSource.includes('exportEml: "导出 EML"'));
+  assert.ok(i18nSource.includes('exportEml: "导出"'));
 });
 
 test("custom sender prefix validation, normalization, and AccountInputSchema support full & SMTP-only accounts", () => {
@@ -4364,11 +4384,11 @@ test("custom sender prefix and SMTP-only UI controls are wired across AccountMod
 
   assert.ok(mailDetailSrc.includes("formatAccountEmailLabel(message.from.address)"));
 
-  assert.ok(i18nSrc.includes('allowCustomFromPrefix: "Allow Custom Sender Prefix"'));
-  assert.ok(i18nSrc.includes('allowCustomFromPrefix: "允许自定义发件前缀"'));
+  assert.ok(i18nSrc.includes('allowCustomFromPrefix: "Custom Sender Prefix"'));
+  assert.ok(i18nSrc.includes('allowCustomFromPrefix: "自定义发件前缀"'));
   assert.ok(i18nSrc.includes("allowCustomFromPrefixDomainOnlyHint:"));
-  assert.ok(i18nSrc.includes('smtpOnly: "SMTP Only"'));
-  assert.ok(i18nSrc.includes('smtpOnly: "仅 SMTP 发信"'));
+  assert.ok(i18nSrc.includes('smtpOnly: "Send Only"'));
+  assert.ok(i18nSrc.includes('smtpOnly: "仅发信"'));
 });
 
 test("domain-only SMTP enforcement and unified IMAP/POP3 email validation in testAccount and saveAccount", async () => {
@@ -5040,8 +5060,8 @@ test("unifiedFolders defaults to disabled with multiple accounts and falls back 
   assert.ok(emailScreenSrc.includes("resolveEffectiveAccountId("));
   assert.ok(emailScreenSrc.includes("resolveNotificationTargetAccountId("));
 
-  assert.ok(i18nSrc.includes('toggleUnifiedFolders: "Toggle Unified Folders"'));
-  assert.ok(i18nSrc.includes('toggleUnifiedFolders: "切换统一文件夹"'));
+  assert.ok(i18nSrc.includes('toggleUnifiedFolders: "All Mail"'));
+  assert.ok(i18nSrc.includes('toggleUnifiedFolders: "全部邮箱"'));
 });
 
 test("AccountModal split incoming/outgoing server config helpers and UI wiring", async () => {
@@ -8758,14 +8778,14 @@ test("Client UI wiring: SMTP-only restore/move options, actionable Move dropdown
     "MailDetail must compute hasActionableMoveOptions via some((opt) => !opt.isCurrent)",
   );
   assert.ok(
-    mailDetailSrc.includes(
-      "hasActionableMoveOptions && messageKey !== null && moveMenuMessageKey === messageKey",
-    ),
-    "MailDetail must gate moveMenuOpen on hasActionableMoveOptions",
+    mailDetailSrc.includes("hasActionableMoveOptions &&\n    moreMenuOpen &&"),
+    "MailDetail must gate moveSubmenuOpen on hasActionableMoveOptions",
   );
   assert.ok(
-    mailDetailSrc.includes("{!isDraft && onMoveToFolder && hasActionableMoveOptions && ("),
-    "MailDetail must gate Move dropdown button rendering on hasActionableMoveOptions",
+    mailDetailSrc.includes(
+      "const canMoveToFolder = !isDraft && Boolean(onMoveToFolder) && hasActionableMoveOptions;",
+    ),
+    "MailDetail must gate Move submenu item rendering on hasActionableMoveOptions",
   );
 
   assert.ok(
@@ -9724,54 +9744,80 @@ test("EmailService sync migrates previously custom-subscribed Drafts mailbox int
   }
 });
 
-test("MailDetail and SelectedMessagesPane action toolbars order Move/Spam, Mark Unread/Delete, and right-align Star/Export/Print", async () => {
+test("MailDetail orders Reply/Forward/Translate/Delete/More(Archive/Mark Unread/Spam) and SelectedMessagesPane keeps batch toolbar order", async () => {
   const rootDir = fileURLToPath(new URL("..", import.meta.url));
   const [mailDetailSrc, selectedPaneSrc] = await Promise.all([
     readFile(join(rootDir, "client/MailDetail.tsx"), "utf8"),
     readFile(join(rootDir, "client/SelectedMessagesPane.tsx"), "utf8"),
   ]);
 
-  const assertToolbarOrder = (source: string, label: string, startMarker: string, endMarker: string) => {
-    const start = source.indexOf(startMarker);
-    const end = source.indexOf(endMarker, start);
-    assert.ok(start > 0 && end > start, `${label}: failed to locate actionBar block`);
-    const bar = source.slice(start, end);
+  const detailStart = mailDetailSrc.indexOf("style={styles.actionBar}");
+  const detailEnd = mailDetailSrc.indexOf("/* Full-width wrapping Subject row */", detailStart);
+  assert.ok(detailStart > 0 && detailEnd > detailStart, "MailDetail: failed to locate actionBar block");
+  const detailBar = mailDetailSrc.slice(detailStart, detailEnd);
 
-    const idxArchive = bar.indexOf('icon="Archive"');
-    const idxMove = bar.indexOf('icon="FolderInput"');
-    const idxSpam = bar.indexOf('icon="ShieldAlert"');
-    const idxMarkUnread = bar.indexOf('t("mail.markUnread")');
-    const idxDelete = bar.indexOf('icon="Trash2"');
-    const idxTrailing = bar.indexOf("styles.actionBarTrailing");
-    const idxStar = bar.indexOf('icon="Star"');
-    const idxExport = bar.indexOf('icon="Download"');
-    const idxPrint = bar.indexOf('icon="Printer"');
+  const idxReply = detailBar.indexOf('icon="Reply"');
+  const idxForward = detailBar.indexOf('icon="Forward"');
+  const idxTranslate = detailBar.indexOf('icon="Languages"');
+  const idxDelete = detailBar.indexOf('icon="Trash2"');
+  const idxMore = detailBar.indexOf('icon="MoreHorizontal"');
+  const idxArchive = detailBar.indexOf('name="Archive"');
+  const idxMarkUnread = detailBar.indexOf('t("mail.markUnread")');
+  const idxSpam = detailBar.indexOf('name="ShieldAlert"');
+  const idxMove = detailBar.indexOf('name="FolderInput"');
+  const idxTrailing = detailBar.indexOf("styles.actionBarTrailing");
+  const idxStar = detailBar.indexOf('icon="Star"');
+  const idxExport = detailBar.indexOf('icon="Download"');
+  const idxPrint = detailBar.indexOf('icon="Printer"');
 
-    assert.ok(idxArchive >= 0 && idxMove > idxArchive, `${label}: Move must follow Archive`);
-    assert.ok(idxSpam > idxMove, `${label}: Move must come before Spam`);
-    assert.ok(idxMarkUnread > idxSpam, `${label}: Mark Unread must follow Spam`);
-    assert.ok(idxDelete > idxMarkUnread, `${label}: Mark Unread must come before Delete`);
-    assert.ok(idxTrailing > idxDelete, `${label}: trailing group must follow Delete`);
-    assert.ok(idxStar > idxTrailing, `${label}: Star must be inside trailing right group`);
-    assert.ok(idxExport > idxStar, `${label}: Export must follow Star`);
-    assert.ok(idxPrint > idxExport, `${label}: Print must follow Export`);
-    assert.ok(
-      source.includes('marginLeft: "auto"'),
-      `${label}: trailing action group must push to the right edge`,
-    );
-  };
-
-  assertToolbarOrder(
-    mailDetailSrc,
-    "MailDetail",
-    "style={styles.actionBar}",
-    "/* Full-width wrapping Subject row */",
+  assert.ok(idxReply >= 0 && idxForward > idxReply, "MailDetail: Forward must follow Reply");
+  assert.ok(idxTranslate > idxForward, "MailDetail: Translate must follow Forward");
+  assert.ok(idxDelete > idxTranslate, "MailDetail: Delete must follow Translate");
+  assert.ok(idxMore > idxDelete, "MailDetail: More must follow Delete");
+  assert.ok(idxArchive > idxMore, "MailDetail: Archive must live inside More menu");
+  assert.ok(idxMarkUnread > idxArchive, "MailDetail: Mark Unread must follow Archive in More menu");
+  assert.ok(idxSpam > idxMarkUnread, "MailDetail: Spam must follow Mark Unread in More menu");
+  assert.ok(idxMove > idxSpam, "MailDetail: Move to Folder must follow Spam in More menu");
+  assert.ok(idxTrailing > idxMore, "MailDetail: trailing group must follow More");
+  assert.ok(idxStar > idxTrailing, "MailDetail: Star must be inside trailing right group");
+  assert.ok(idxExport > idxStar, "MailDetail: Export must follow Star");
+  assert.ok(idxPrint > idxExport, "MailDetail: Print must follow Export");
+  assert.ok(
+    mailDetailSrc.includes('marginLeft: "auto"'),
+    "MailDetail: trailing action group must push to the right edge",
   );
-  assertToolbarOrder(
-    selectedPaneSrc,
-    "SelectedMessagesPane",
+
+  const selStart = selectedPaneSrc.indexOf(
     "style={[styles.actionBar, { zIndex: anyActionMenuOpen ? 30 : 1 }]}",
-    "{anyActionMenuOpen && (",
+  );
+  const selEnd = selectedPaneSrc.indexOf("{anyActionMenuOpen && (", selStart);
+  assert.ok(
+    selStart > 0 && selEnd > selStart,
+    "SelectedMessagesPane: failed to locate actionBar block",
+  );
+  const selBar = selectedPaneSrc.slice(selStart, selEnd);
+
+  const selIdxArchive = selBar.indexOf('icon="Archive"');
+  const selIdxMove = selBar.indexOf('icon="FolderInput"');
+  const selIdxSpam = selBar.indexOf('icon="ShieldAlert"');
+  const selIdxMarkUnread = selBar.indexOf('t("mail.markUnread")');
+  const selIdxDelete = selBar.indexOf('icon="Trash2"');
+  const selIdxTrailing = selBar.indexOf("styles.actionBarTrailing");
+  const selIdxStar = selBar.indexOf('icon="Star"');
+  const selIdxExport = selBar.indexOf('icon="Download"');
+  const selIdxPrint = selBar.indexOf('icon="Printer"');
+
+  assert.ok(selIdxArchive >= 0 && selIdxMove > selIdxArchive, "SelectedMessagesPane: Move must follow Archive");
+  assert.ok(selIdxSpam > selIdxMove, "SelectedMessagesPane: Move must come before Spam");
+  assert.ok(selIdxMarkUnread > selIdxSpam, "SelectedMessagesPane: Mark Unread must follow Spam");
+  assert.ok(selIdxDelete > selIdxMarkUnread, "SelectedMessagesPane: Mark Unread must come before Delete");
+  assert.ok(selIdxTrailing > selIdxDelete, "SelectedMessagesPane: trailing group must follow Delete");
+  assert.ok(selIdxStar > selIdxTrailing, "SelectedMessagesPane: Star must be inside trailing right group");
+  assert.ok(selIdxExport > selIdxStar, "SelectedMessagesPane: Export must follow Star");
+  assert.ok(selIdxPrint > selIdxExport, "SelectedMessagesPane: Print must follow Export");
+  assert.ok(
+    selectedPaneSrc.includes('marginLeft: "auto"'),
+    "SelectedMessagesPane: trailing action group must push to the right edge",
   );
 });
 
@@ -12980,12 +13026,28 @@ test("formatRemoteOpFailedToast formats single, batch, and empty-folder rollback
 });
 
 test("emailTranslations passes Paseo defineTranslations placeholder validation across all locales", () => {
+  const enMail = emailTranslations.resources.en.mail;
   const zhMail = emailTranslations.resources["zh-CN"].mail;
+  const zhCompose = emailTranslations.resources["zh-CN"].compose;
+  const zhPrivacy = emailTranslations.resources["zh-CN"].privacy;
   assert.ok(typeof zhMail === "object" && zhMail !== null);
-  assert.ok(emailTranslations.resources.en.mail.remoteSyncFailedMoveBatch.includes("{{others}}"));
-  assert.ok(String(zhMail.remoteSyncFailedMoveBatch).includes("{{others}}"));
-  assert.ok(String(zhMail.remoteSyncFailedDeleteBatch).includes("{{others}}"));
-  assert.ok(String(zhMail.remoteSyncFailedFlagBatch).includes("{{others}}"));
+  assert.ok(typeof zhCompose === "object" && zhCompose !== null);
+  assert.ok(typeof zhPrivacy === "object" && zhPrivacy !== null);
+  assert.ok(enMail.remoteSyncFailedMoveBatch.includes("{{others}}"));
+  assert.ok(String(zhMail.remoteSyncFailedMoveBatch).includes("及另 {{others}} 封"));
+  assert.ok(String(zhMail.remoteSyncFailedDeleteBatch).includes("及另 {{others}} 封"));
+  assert.ok(String(zhMail.remoteSyncFailedFlagBatch).includes("及另 {{others}} 封"));
+  assert.equal(enMail.externalHostSingle, "External images");
+  assert.equal(enMail.externalHosts, "External images");
+  assert.equal(String(zhCompose.ccBccToggle), "抄送 / 密送");
+  assert.equal(emailTranslations.resources.en.privacy.statTrackers, "Trackers");
+  assert.equal(emailTranslations.resources.en.privacy.sectionTrackers, "Trackers");
+  assert.equal(emailTranslations.resources.en.privacy.statTrackingLinks, "Tracking Links");
+  assert.equal(emailTranslations.resources.en.privacy.sectionTrackingLinks, "Tracking Links");
+  assert.equal(String(zhPrivacy.statTrackers), "追踪项");
+  assert.equal(String(zhPrivacy.sectionTrackers), "追踪项");
+  assert.equal(String(zhPrivacy.statTrackingLinks), "追踪链接");
+  assert.equal(String(zhPrivacy.sectionTrackingLinks), "追踪链接");
 });
 
 test("EmailService failed optimistic move to trash followed by queued emptyTrash never deletes unmoved message from INBOX", async () => {
@@ -13782,4 +13844,50 @@ test("EmailAgentTools enforces granular global aiAllowedActions for normal agent
     service.dispose();
     await rm(dataDir, { recursive: true, force: true });
   }
+});
+
+test("UI regression checks: sidebar More toggle collapses cleanly, MailDetail avoids nested setState, PrivacyModals shows compact URL previews", async () => {
+  const rootDir = fileURLToPath(new URL("..", import.meta.url).href);
+  const [emailScreenSrc, mailDetailSrc, privacyModalsSrc] = await Promise.all([
+    readFile(join(rootDir, "client/EmailScreen.tsx"), "utf8"),
+    readFile(join(rootDir, "client/MailDetail.tsx"), "utf8"),
+    readFile(join(rootDir, "client/PrivacyModals.tsx"), "utf8"),
+  ]);
+
+  // 1. Sidebar More folder toggle uses explicit state + useEffect auto-expand without || activeInSecondary render override
+  assert.ok(
+    !emailScreenSrc.includes("|| activeInSecondary"),
+    "EmailScreen must not force moreOpen via || activeInSecondary so More can collapse while viewing Archive/Spam/Trash",
+  );
+  assert.ok(
+    emailScreenSrc.includes("const activeSecondaryMoreKey =") &&
+      emailScreenSrc.includes("setExpandedMoreKeys((prev) =>\n      prev[activeSecondaryMoreKey] ? prev : { ...prev, [activeSecondaryMoreKey]: true },"),
+    "EmailScreen must auto-expand expandedMoreKeys[activeSecondaryMoreKey] when entering a secondary folder",
+  );
+
+  // 2. MailDetail combines More menu & Move submenu into a single actionMenuState (no nested setState inside updater)
+  assert.ok(
+    mailDetailSrc.includes("const [actionMenuState, setActionMenuState] = useState<{"),
+    "MailDetail must manage action menus via unified actionMenuState",
+  );
+  assert.ok(
+    !mailDetailSrc.includes("setMoveSubmenuMessageKey("),
+    "MailDetail must not call nested setMoveSubmenuMessageKey inside a setState updater",
+  );
+  assert.ok(
+    !mailDetailSrc.includes('t("mail.externalHosts", { count:'),
+    "MailDetail must not pass unused count interpolation to mail.externalHosts",
+  );
+  assert.ok(
+    !mailDetailSrc.includes('t("mail.remoteBlockedBannerMultiHosts", { count:'),
+    "MailDetail must not pass unused count interpolation to mail.remoteBlockedBannerMultiHosts",
+  );
+
+  // 3. PrivacyModals restores compact single-line URL previews for trackers and tracking links
+  assert.ok(
+    privacyModalsSrc.includes("numberOfLines={1}") &&
+      privacyModalsSrc.includes("{formatCompactUrlPreview(item.url)}") &&
+      privacyModalsSrc.includes("{formatCompactUrlPreview(cleanedCopyTarget ?? item.url)}"),
+    "PrivacyModals must display compact single-line URL previews in both Trackers and Tracking Links sections",
+  );
 });

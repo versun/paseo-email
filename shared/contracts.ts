@@ -793,7 +793,7 @@ export const TriggerRuleSchema = z.object({
   agentModeId: z.string().trim().max(128).optional(),
   stopOnMatch: z.boolean().default(false),
   allowCascade: z.boolean().default(false),
-  notifyPolicy: TriggerNotifyPolicySchema.default("on_error"),
+  notifyPolicy: TriggerNotifyPolicySchema.default("on_action"),
   timeoutSeconds: z.number().int().min(30).max(900).default(180),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -824,7 +824,7 @@ export const TriggerRuleInputSchema = z.object({
   agentModeId: z.string().trim().max(128).optional(),
   stopOnMatch: z.boolean().default(false),
   allowCascade: z.boolean().default(false),
-  notifyPolicy: TriggerNotifyPolicySchema.default("on_error"),
+  notifyPolicy: TriggerNotifyPolicySchema.default("on_action"),
   timeoutSeconds: z.number().int().min(30).max(900).default(180),
 });
 export type TriggerRuleInput = z.infer<typeof TriggerRuleInputSchema>;
