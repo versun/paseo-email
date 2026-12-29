@@ -808,14 +808,39 @@ export function MailDetail({
   const translateHasError =
     translateActive && !translatedData && !isTranslating && translateQuery.isError;
   const showingTranslatedBody = translateActive && Boolean(translatedData);
+  const showingTranslatedHtml =
+    showingTranslatedBody &&
+    effectiveFormat === "html" &&
+    Boolean(translatedData?.html) &&
+    Boolean(HtmlFrame);
+  const preparedTranslatedHtml = useMemo(() => {
+    if (!showingTranslatedHtml || !translatedData?.html || !message) return null;
+    return prepareEmailHtmlDocument(translatedData.html, theme.colors, {
+      showImages: allowImages,
+      allowInlineImages: true,
+      blockTrackers,
+      blockTrackingLinks,
+      senderDomain: message.from.address,
+    });
+  }, [
+    showingTranslatedHtml,
+    translatedData?.html,
+    message,
+    theme.colors,
+    allowImages,
+    blockTrackers,
+    blockTrackingLinks,
+  ]);
+  const translatedHtmlDocument = preparedTranslatedHtml?.html ?? null;
+  const translatedExternalImageOrigins = preparedTranslatedHtml?.externalImageOrigins ?? [];
   const langPickerOpen =
     showingTranslatedBody && messageKey !== null && langPickerMessageKey === messageKey;
   const translatedTextSegments = useMemo(
     () =>
-      showingTranslatedBody && translatedData?.text
+      showingTranslatedBody && !showingTranslatedHtml && translatedData?.text
         ? splitPlainTextWithUrls(translatedData.text)
         : [],
-    [showingTranslatedBody, translatedData?.text],
+    [showingTranslatedBody, showingTranslatedHtml, translatedData?.text],
   );
   const translateLangLabel =
     TRANSLATE_TARGET_LANGUAGES.find((item) => item.code === translateTargetLang)?.label ??
@@ -1905,7 +1930,10 @@ export function MailDetail({
       )}
 
       {/* HTML Hidden Remote Images Notice Bar */}
-      {!showingTranslatedBody && effectiveFormat === "html" && hasRemoteImages && !allowImages && (
+      {(!showingTranslatedBody || showingTranslatedHtml) &&
+        effectiveFormat === "html" &&
+        hasRemoteImages &&
+        !allowImages && (
         <View
           style={[
             styles.remoteBar,
@@ -2031,7 +2059,19 @@ export function MailDetail({
         style={styles.scroll}
         contentContainerStyle={{ padding: compact ? 14 : 20 }}
       >
-        {showingTranslatedBody ? (
+        {showingTranslatedHtml && translatedHtmlDocument ? (
+          <HtmlFrame
+            key={`${message.accountId}:${message.id}:tr:${translateTargetLang}:${translateConfigKey}-${allowImages ? "img" : "noimg"}-${blockTrackers ? "notrk" : "trk"}-${blockTrackingLinks ? "nolnk" : "lnk"}`}
+            html={translatedHtmlDocument}
+            csp={
+              allowImages && translatedExternalImageOrigins.length > 0
+                ? { resourceDomains: translatedExternalImageOrigins }
+                : undefined
+            }
+            autoHeight={{ min: 120, max: 4000 }}
+            onMessage={handleFrameMessage}
+          />
+        ) : showingTranslatedBody ? (
           <Text
             selectable
             style={{

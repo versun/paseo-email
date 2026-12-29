@@ -368,6 +368,7 @@ export const TranslateMessageOutputSchema = z.discriminatedUnion("status", [
     status: z.literal("done"),
     subject: z.string(),
     text: z.string(),
+    html: z.string().optional(),
     targetLang: TranslateTargetLanguageSchema,
     truncated: z.boolean(),
     cached: z.boolean(),
