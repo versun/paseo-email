@@ -1417,21 +1417,6 @@ export function EmailScreen({ theme, layout, params, navigation }: PluginScreenP
     allAccountsSmtpOnly,
     updateSelectedMessageRef,
   ]);
-  const activeCounts = useMemo<FolderCounts>(() => {
-    if (selectedAccountId === null) {
-      return stateQuery.data?.counts ?? messagesQuery.data?.counts ?? EMPTY_COUNTS;
-    }
-    if (activeAccount?.folderCounts) {
-      return activeAccount.folderCounts;
-    }
-    return messagesQuery.data?.counts ?? globalCounts;
-  }, [
-    selectedAccountId,
-    stateQuery.data?.counts,
-    activeAccount,
-    messagesQuery.data?.counts,
-    globalCounts,
-  ]);
   const rawMessages = messagesQuery.data?.messages ?? [];
   rawMessagesRef.current = rawMessages;
   const totalInFolder = messagesQuery.data?.total ?? rawMessages.length;

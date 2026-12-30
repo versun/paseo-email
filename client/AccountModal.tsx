@@ -808,7 +808,7 @@ export function AccountModal({
               />
             </View>
 
-            {(Boolean(editingAccount) || showAdvanced) && (
+            {Boolean(editingAccount) && (
               <View style={styles.fieldRow}>
                 <Text
                   style={[
@@ -860,6 +860,43 @@ export function AccountModal({
 
           {showAdvanced && (
             <View style={styles.serverStack}>
+              {!editingAccount && (
+                <View
+                  style={[
+                    styles.panelBox,
+                    {
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}
+                >
+                  <View style={styles.fieldRow}>
+                    <Text
+                      style={[
+                        styles.miniLabel,
+                        { color: theme.colors.foregroundMuted },
+                      ]}
+                    >
+                      {t("account.displayNameOptional")}
+                    </Text>
+                    <TextInput
+                      value={name}
+                      onChangeText={setName}
+                      placeholder={t("account.displayNamePlaceholder")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      style={[
+                        styles.boxInput,
+                        {
+                          color: theme.colors.foreground,
+                          backgroundColor: theme.colors.surface0,
+                          borderColor: theme.colors.border,
+                          fontSize: fontSizeSm,
+                        },
+                      ]}
+                    />
+                  </View>
+                </View>
+              )}
               {/* Part 1: Incoming (收信) */}
               <View
                 style={[
@@ -1389,20 +1426,7 @@ export function AccountModal({
                   { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border },
                 ]}
               >
-                <View style={styles.cardHeaderRow}>
-                  <View style={styles.cardTitleGroup}>
-                    <Icon name="Folder" size={14} color={theme.colors.accent} />
-                    <Text
-                      style={{
-                        color: theme.colors.foreground,
-                        fontSize: fontSizeSm,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {t("account.remoteFoldersTitle")}
-                    </Text>
-                  </View>
-
+                <View style={styles.remoteActionRow}>
                   <Pressable
                     accessibilityRole="button"
                     disabled={
@@ -2038,6 +2062,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 7,
     borderRadius: 4,
+  },
+  remoteActionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
   },
   remoteActionBtn: {
     flexDirection: "row",
